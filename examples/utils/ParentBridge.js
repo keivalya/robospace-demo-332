@@ -17,7 +17,8 @@
 
 import { resolveEntryXmlPath, snapshotSceneDir, assertSafePackId, safeRelativePath } from './safePath.js';
 import { fetchBytesWithRetry } from './fetchRetry.js';
-import { CHALLENGES } from './challengeRegistry.js';
+import { validateBlockProgram } from './blockProgram.js';
+import { freshEditorState } from './starterProgram.js';
 
 const PROTOCOL_VERSION = 1;
 const HELLO_TIMEOUT_MS = 1500;
@@ -161,7 +162,6 @@ export class ParentBridge {
     // { id, commit, sceneDir, paths }. `paths` is what keeps a snapshot small —
     // see serializeSnapshot.
     this.robotPack = null;
-    this._hasLoadedProjectScript = false;
 
     // In-flight scene work. Both kinds must be single-flight, but they want opposite
     // treatment on collision — see _handleApplyScene and the LOAD_PROJECT case.
@@ -320,7 +320,7 @@ export class ParentBridge {
       this._fire(this._onConnectedCbs);
       this._send('READY', {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla'],
+        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program'],
       });
       return;
     }
@@ -342,6 +342,17 @@ export class ParentBridge {
     }
 
     switch (data.type) {
+      case 'HELLO': {
+        // A parent may recreate its bridge after a React refresh. Re-advertise
+        // capabilities only to the same locked parent, with the original nonce.
+        const nonce = expectedNonce();
+        if (nonce && data.payload?.bridgeNonce !== nonce) return;
+        this._send('READY', {
+          protocolVersion: PROTOCOL_VERSION,
+          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program'],
+        });
+        break;
+      }
       case 'PING':
         this._send('PONG', { uptimeMs: performance.now() }, data.id);
         break;
@@ -443,135 +454,6 @@ export class ParentBridge {
         }, data.id);
         break;
       }
-      case 'START_CHALLENGE': {
-        const { challengeId, resetScript } = data.payload || {};
-        const spec = CHALLENGES[challengeId];
-        if (!spec) {
-          this._send('ERROR', { code: 'CHALLENGE_NOT_FOUND', message: `Challenge "${challengeId}" not found` }, data.id);
-          break;
-        }
-        const started = this.demo.startChallenge(
-          challengeId,
-          (progress) => this._send('CHALLENGE_PROGRESS', progress),
-          (result) => this._send('CHALLENGE_COMPLETE', result)
-        );
-        if (started) {
-          if (spec.starterPython && typeof window.setPythonScript === 'function') {
-            const currentScript = (typeof window.getPythonScript === 'function') ? window.getPythonScript().trim() : '';
-            if (resetScript || !currentScript || (!this._hasLoadedProjectScript && currentScript.includes('Moving UR5e arm to target'))) {
-              window.setPythonScript(spec.starterPython);
-              this.emitDirty('challenge_started');
-            }
-          }
-          this._send('CHALLENGE_STARTED', {
-            challengeId,
-            title: spec.title,
-            starterPython: spec.starterPython,
-            challenge: {
-              id: spec.id,
-              title: spec.title,
-              subtitle: spec.subtitle,
-              difficulty: spec.difficulty,
-              robotName: spec.robotName,
-              xpReward: spec.xpReward,
-              starTargets: spec.starTargets,
-              targetPositions: spec.targetPositions,
-            },
-          }, data.id);
-        } else {
-          this._send('ERROR', { code: 'CHALLENGE_START_FAILED', message: 'Failed to start challenge evaluator' }, data.id);
-        }
-        break;
-      }
-      case 'STOP_CHALLENGE': {
-        this.demo.stopChallenge();
-        this._send('CHALLENGE_STOPPED', {}, data.id);
-        break;
-      }
-      case 'GET_CHALLENGES': {
-        const list = Object.values(CHALLENGES).map((c) => ({
-          id: c.id,
-          title: c.title,
-          subtitle: c.subtitle,
-          difficulty: c.difficulty,
-          robotName: c.robotName,
-          xpReward: c.xpReward,
-          starTargets: c.starTargets,
-          starterPython: c.starterPython,
-        }));
-        this._send('CHALLENGES_LIST', { challenges: list }, data.id);
-        break;
-      }
-      case 'TOGGLE_DATASET_PANEL': {
-        const ui = this.demo.datasetPipelineUI;
-        if (!ui) {
-          this._send('ERROR', { code: 'DATASET_UI_NOT_AVAILABLE', message: 'Dataset pipeline UI not initialized' }, data.id);
-          break;
-        }
-        ui.toggle();
-        this._send('DATASET_PANEL_TOGGLED', {}, data.id);
-        break;
-      }
-      case 'OPEN_DATASET_PANEL': {
-        const ui = this.demo.datasetPipelineUI;
-        if (!ui) {
-          this._send('ERROR', { code: 'DATASET_UI_NOT_AVAILABLE', message: 'Dataset pipeline UI not initialized' }, data.id);
-          break;
-        }
-        ui.show();
-        this._send('DATASET_PANEL_OPENED', {}, data.id);
-        break;
-      }
-      case 'START_DATASET_GENERATION': {
-        const ui = this.demo.datasetPipelineUI;
-        if (!ui) {
-          this._send('ERROR', { code: 'DATASET_UI_NOT_AVAILABLE', message: 'Dataset pipeline UI not initialized' }, data.id);
-          break;
-        }
-        ui.show();
-        ui.startGeneration()
-          .then(() => this._send('DATASET_STARTED', {}, data.id))
-          .catch((err) => this._send('ERROR', { code: 'DATASET_START_FAILED', message: String(err?.message || err) }, data.id));
-        break;
-      }
-      case 'STOP_DATASET_GENERATION': {
-        if (this.demo.datasetPipelineUI) {
-          this.demo.datasetPipelineUI.stopGeneration();
-        }
-        this._send('DATASET_STOPPED', {}, data.id);
-        break;
-      }
-      case 'GET_DATASET_STATUS': {
-        const progress = this.demo.dataRecorder ? this.demo.dataRecorder.getProgress() : null;
-        this._send('DATASET_STATUS', { progress }, data.id);
-        break;
-      }
-      case 'DOWNLOAD_DATASET': {
-        if (!this.demo.datasetPipelineUI) {
-          this._send('ERROR', { code: 'DATASET_UI_NOT_AVAILABLE', message: 'Dataset pipeline UI not initialized' }, data.id);
-          break;
-        }
-        this.demo.datasetPipelineUI.downloadZip()
-          .then(() => this._send('DATASET_DOWNLOAD_STARTED', {}, data.id))
-          .catch((err) => this._send('ERROR', { code: 'DATASET_DOWNLOAD_FAILED', message: String(err?.message || err) }, data.id));
-        break;
-      }
-      case 'PUSH_DATASET_TO_HF': {
-        const { repoId, token, isPrivate } = data.payload || {};
-        if (!this.demo.datasetPipelineUI?.exporter) {
-          this._send('ERROR', { code: 'EXPORTER_NOT_AVAILABLE', message: 'Exporter not initialized' }, data.id);
-          break;
-        }
-        this.demo.datasetPipelineUI.exporter.pushToHuggingFace({
-          repoId,
-          token,
-          isPrivate,
-          onProgress: (p) => this._send('DATASET_HF_PROGRESS', p),
-        })
-          .then((res) => this._send('DATASET_HF_COMPLETE', res, data.id))
-          .catch((err) => this._send('ERROR', { code: 'HF_PUSH_FAILED', message: String(err?.message || err) }, data.id));
-        break;
-      }
       default:
         // Unknown but well-formed message — ignore.
         break;
@@ -670,19 +552,23 @@ export class ParentBridge {
       }
     }
 
-    const script = (typeof window.getPythonScript === 'function') ? window.getPythonScript() : '';
+    const pendingEditor = window.__robospacePendingEditorState;
+    if (!pendingEditor && typeof window.getPythonScript !== 'function') throw new Error('The editor is still loading. Try saving again in a moment.');
+    const script = pendingEditor ? pendingEditor.script : window.getPythonScript();
+    const editor = pendingEditor?.editor || (typeof window.getEditorState === 'function' ? window.getEditorState() : { mode: 'python', python: script, workspace: null });
     let splitRatio = 0.6;
     try { splitRatio = parseFloat(localStorage.getItem('robospace_split_ratio')) || 0.6; } catch (_) {}
 
     const sceneName = entryXmlPath ? entryXmlPath.split('/').slice(-2, -1)[0] || entryXmlPath.split('/')[0] : 'scene';
 
     return {
-      schemaVersion: 2,
+      schemaVersion: 3,
       sceneName,
       entryXmlPath,
       robotPack,
       files,
       script,
+      editor,
       camera: {
         position: demo.camera.position.toArray(),
         target: demo.controls.target.toArray(),
@@ -707,6 +593,7 @@ export class ParentBridge {
   }
 
   async applySnapshot(snap) {
+    if (window._pythonIsRunning) throw new Error('Stop the Python program before restoring a checkpoint or loading another project.');
     const demo = this.demo;
     if (!snap || !snap.entryXmlPath) throw new Error('snapshot missing entryXmlPath');
 
@@ -790,6 +677,7 @@ export class ParentBridge {
     if (sceneSelector) sceneSelector.value = entryXmlPath;
 
     this.suppressCameraReset = true;
+    demo.playback = null;
     try {
       await demo.reloadScene(entryXmlPath);
     } finally {
@@ -829,9 +717,11 @@ export class ParentBridge {
       demo.controls.update();
     }
 
-    if (typeof snap.script === 'string' && typeof window.setPythonScript === 'function') {
-      window.setPythonScript(snap.script, { silent: true });
-      this._hasLoadedProjectScript = true;
+    if (typeof snap.script === 'string') {
+      const editor = snap.editor || { mode: 'python', python: snap.script, workspace: null };
+      if (typeof window.restoreEditorState === 'function') { window.restoreEditorState(editor, { silent: true }); delete window.__robospacePendingEditorState; }
+      else if (typeof window.setPythonScript === 'function' && !snap.editor) window.setPythonScript(snap.script, { silent: true });
+      else window.__robospacePendingEditorState = { editor, script: snap.script };
     }
 
     if (snap.ui) {
@@ -874,7 +764,6 @@ export class ParentBridge {
   }
 
   async _handleNewProject(_payload) {
-    this._hasLoadedProjectScript = false;
     // Reset to the default built-in scene + default script.
     const defaultScene = 'universal_robots_ur5e/scene.xml';
     this.demo.params.scene = defaultScene;
@@ -883,9 +772,14 @@ export class ParentBridge {
     this.suppressCameraReset = false;
     await this.demo.reloadScene();
 
-    if (typeof window.resetPythonScript === 'function') {
-      window.resetPythonScript();
+    // A new project always starts small, including when Python is still booting.
+    const editor = freshEditorState();
+    window.__robospacePendingEditorState = { script: editor.python, editor };
+    if (typeof window.restoreEditorState === 'function') {
+      window.restoreEditorState(editor);
+      delete window.__robospacePendingEditorState;
     }
+
 
     // A fresh project is not backed by a robot pack until one is applied.
     this.robotPack = null;
@@ -920,7 +814,10 @@ export class ParentBridge {
    * including rendering, which no Node test covers.
    */
   async _handleApplyScene(payload, requestId) {
-    const { sceneName, robotPack = null, files, script, entryXmlPath, settle } = payload;
+    if (window._pythonIsRunning) throw new Error('Stop the Python program before applying a proposal.');
+    const { sceneName, robotPack = null, files, script, blocks, entryXmlPath, settle } = payload;
+    const blockProgram = blocks == null ? null : validateBlockProgram(blocks);
+    if (blockProgram && typeof script === 'string') throw new Error('Choose a Python or blocks proposal, not both.');
     const hasFiles = Array.isArray(files) && files.length > 0;
 
     // Reject rather than queue. writeGeneratedScene begins with rmrf of the scene
@@ -937,15 +834,21 @@ export class ParentBridge {
     }
     if (hasFiles) this._applyInFlight = true;
     try {
-      return await this._applyScene({ sceneName, robotPack, files, script, entryXmlPath, settle, hasFiles }, requestId);
+      return await this._applyScene({ sceneName, robotPack, files, script, blockProgram, entryXmlPath, settle, hasFiles }, requestId);
     } finally {
       if (hasFiles) this._applyInFlight = false;
     }
   }
 
-  async _applyScene({ sceneName, robotPack, files, script, entryXmlPath, settle, hasFiles }, requestId) {
+  async _applyScene({ sceneName, robotPack, files, script, blockProgram, entryXmlPath, settle, hasFiles }, requestId) {
 
     if (!hasFiles) {
+      if (blockProgram) {
+        if (typeof window.applyBlockProgram !== 'function') throw new Error('The blocks editor is not ready.');
+        window.applyBlockProgram(blockProgram);
+        this.emitDirty('agent-blocks');
+        return { projectId: this.projectId, blocksOnly: true, entryXmlPath: this.demo.params.scene };
+      }
       if (typeof script !== 'string') {
         throw new Error('APPLY_SCENE needs files[] to build a scene, or script to set the controller.');
       }
@@ -993,6 +896,10 @@ export class ParentBridge {
     const sceneSelector = document.getElementById('scene-selector');
     if (sceneSelector) sceneSelector.value = result.entryXmlPath;
 
+    if (blockProgram) {
+      if (typeof window.applyBlockProgram !== 'function') throw new Error('The blocks editor is not ready.');
+      window.applyBlockProgram(blockProgram);
+    }
     if (typeof script === 'string' && !this._setScript(script)) {
       console.warn('[ParentBridge] scene applied but the Python editor was not ready for the script');
     }
@@ -1336,8 +1243,8 @@ export class ParentBridge {
 
   _setScript(script) {
     if (typeof window.setPythonScript !== 'function') return false;
-    window.setPythonScript(script);
-    return true;
+    if (typeof window.applyPythonProposal === 'function') return window.applyPythonProposal(script);
+    return window.setPythonScript(script) !== false;
   }
 
   async _currentModelStats() {

@@ -2,11 +2,14 @@
 import * as THREE from 'three';
 import { runVlaBenchmark, formatVlaResult } from './utils/vlaBenchmark.js';
 import { TEACHER_TASKS } from './utils/macroTeacher.js';
-import { getPosition, getQuaternion, readModelNames, readNames } from './mujocoUtils.js';
+import { getPosition, getQuaternion, readNames } from './mujocoUtils.js';
 import { matToQuat } from './utils/mjmath.js';
 import { solveIk } from './utils/ik.js';
+import { appendConsoleLine, showConsoleWelcome } from './utils/consoleOutput.js';
+import { STARTER_SCRIPT } from './utils/starterProgram.js';
 import { createEditorStorage } from './utils/editorStorage.js';
-import { BlockEditor } from './utils/BlockEditor.js';
+const editorModuleVersion = new URL(import.meta.url).searchParams.get('v');
+const { BlockEditor } = await import(`./utils/BlockEditor.js${editorModuleVersion ? `?v=${encodeURIComponent(editorModuleVersion)}` : ''}`);
 
 // Keep the editor's error-navigation API in sync with this versioned module.
 const { createCodeEditor } = await import(`./utils/CodeEditor.js${new URL(import.meta.url).search}`);
@@ -113,25 +116,10 @@ export async function initializePythonEnvironment(demo) {
         };
 
         // Setup Python output to go to the console panel
-        const MAX_OUTPUT_LINES = 2000;
         let cachedOutputArea = null;
-        window.pythonOutput = (text) => {
-            if (!cachedOutputArea) {
-                cachedOutputArea = document.getElementById('python-output');
-            }
-            if (cachedOutputArea) {
-                const line = document.createElement('div');
-                line.style.whiteSpace = 'pre-wrap';
-                line.textContent = text;
-                cachedOutputArea.appendChild(line);
-                // Bounded, because one <div> per line and no limit is a slow tab death
-                // once scripts start looping — a control loop printing every frame adds
-                // 60 nodes a second. Keep the tail; that is the part being read.
-                while (cachedOutputArea.childElementCount > MAX_OUTPUT_LINES) {
-                    cachedOutputArea.removeChild(cachedOutputArea.firstElementChild);
-                }
-                cachedOutputArea.scrollTop = cachedOutputArea.scrollHeight;
-            }
+        window.pythonOutput = (text, level = 'output') => {
+            cachedOutputArea ||= document.getElementById('python-output');
+            appendConsoleLine(cachedOutputArea, text, level);
         };
 
         // Progress and diagnostics from load_robot / load_scene. These went only to
@@ -141,7 +129,7 @@ export async function initializePythonEnvironment(demo) {
             if (level === 'error') console.error(text);
             else if (level === 'warn') console.warn(text);
             else console.log(text);
-            if (typeof window.pythonOutput === 'function') window.pythonOutput(text);
+            if (typeof window.pythonOutput === 'function') window.pythonOutput(text, level === 'log' ? 'info' : level);
         };
         // Add these window functions in initializePythonEnvironment()
 
@@ -512,31 +500,19 @@ export async function initializePythonEnvironment(demo) {
             const frames = (demo.playback && demo.playback.frames) || [];
             const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
-            const recordDataEvery = (demo.dataRecorder && demo.dataRecorder.isRecording)
-                ? Math.max(1, Math.round((1 / demo.dataRecorder.fps) / timestep))
-                : 0;
-
-            let lastAdvancedStep = 0;
+            let completedSteps = 0;
 
             for (let s = 1; s <= steps; s++) {
                 const a = s / steps;
                 for (let i = 0; i < nu; i++) ctrl[i] = from[i] + a * (to[i] - from[i]);
                 sim.step();
+                completedSteps = s;
                 if (s % recordEvery === 0 || s === steps) frames.push(Float64Array.from(sim.qpos));
-                if (recordDataEvery > 0 && (s % recordDataEvery === 0 || s === steps)) {
-                    sim.forward();
-                    if (typeof demo._syncTransforms === 'function') demo._syncTransforms();
-                    if (demo.simClock) {
-                        demo.simClock.advance(s - lastAdvancedStep, timestep);
-                        lastAdvancedStep = s;
-                    }
-                    demo.dataRecorder.recordFrame(demo, true);
-                }
                 // Bail out rather than finish a long motion the user has cancelled.
                 if (s % 500 === 0 && window._pythonShouldStop) break;
             }
-            if (demo.simClock && steps > lastAdvancedStep) {
-                demo.simClock.advance(steps - lastAdvancedStep, timestep);
+            if (demo.simClock) {
+                demo.simClock.advance(completedSteps, timestep);
             }
 
             // Keep the true dynamic state so it can be restored when playback ends —
@@ -549,7 +525,7 @@ export async function initializePythonEnvironment(demo) {
             };
 
             const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-            return { steps, recorded: frames.length, ms };
+            return { steps: completedSteps, recorded: frames.length, ms };
         };
 
         /** Drops any pending playback and shows the current state immediately. */
@@ -793,7 +769,7 @@ export async function initializePythonEnvironment(demo) {
          * Exists because load_robot() stands the arm on a bare floor via
          * defaultRobotScene, which has neither the block nor the cameras the
          * policy needs -- and the only other way to get a task scene was the
-         * dataset panel's Generate button. Loading the same XML the panel and
+         * built-in task templates. Loading the same XML the panel and
          * vla_benchmark use means a hand test and a scored run see one world.
          */
         window.robospaceLoadTaskScene = async (key) => {
@@ -927,8 +903,9 @@ import asyncio
 # guard also dropped any write that was exactly a newline, which swallowed bare
 # print() entirely.
 class OutputRedirector:
-    def __init__(self):
+    def __init__(self, level='output'):
         self._buf = ''
+        self._level = level
 
     def write(self, text):
         if not text:
@@ -936,15 +913,15 @@ class OutputRedirector:
         self._buf += text
         while '\\n' in self._buf:
             line, self._buf = self._buf.split('\\n', 1)
-            window.pythonOutput(line)
+            window.pythonOutput(line, self._level)
 
     def flush(self):
         if self._buf:
-            window.pythonOutput(self._buf)
+            window.pythonOutput(self._buf, self._level)
             self._buf = ''
 
 sys.stdout = OutputRedirector()
-sys.stderr = OutputRedirector()
+sys.stderr = OutputRedirector("error")
 
 _last_heartbeat = 0.0
 
@@ -1844,7 +1821,7 @@ async def load_task_scene(task='so101_pick_cube'):
 
     load_robot() is not enough for the VLA path: it stands the arm on a bare
     floor, so there is no block to pick and no declared cameras -- only the
-    Panda-scale synthesised ones. This loads the same XML the dataset panel and
+    Panda-scale synthesised ones. This loads the same XML the task templates and
     vla_benchmark use, so a hand test and a scored run see the same world.
     """
     res = await window.robospaceLoadTaskScene(task)
@@ -3221,16 +3198,7 @@ def print_sensors():
 # Default high-level robot instance for the current model
 robot = get_robot()
 
-print("RoboSpace")
-print("Getting started:")
-print("  await load_robot('franka_panda')      # only loading needs 'await'")
-print("  print_model()                         # what is loaded, and its names")
-print("  move_to('body:hand', pos=[.5,0,.3], quat=tool_down())")
-print("  open_gripper();  close_gripper();  run(1)")
-print("")
-print("Motion is synchronous -- no 'await'. A few advanced calls (control_loop,")
-print("the vla_* and metaworld_* helpers) do need it; help_api() marks those.")
-print("Try the Examples menu for runnable scripts.")`);
+`);
 
         demo.pythonApiReady = true;
         demo.pythonApiFailed = false;
@@ -3242,38 +3210,6 @@ print("Try the Examples menu for runnable scripts.")`);
         _refreshRunAvailability(demo);
         console.error('Error initializing Python environment:', error);
         throw error;
-    }
-}
-
-/**
- * Announces a new model to the output panel after a scene reload.
- *
- * Deliberately contains no Python. It used to call runPythonAsync("print_info()"),
- * which is reentrancy: load_scene() -> robospaceLoadScene -> writeGeneratedScene ->
- * demo.reloadScene() -> here, all while the user's own coroutine is still suspended at
- * `await load_scene(...)`. That nested run executed in the same globals dict as the
- * user's frame, printed into the middle of their output, and interacted
- * unpredictably with the interrupt and stop state.
- *
- * Nothing here needed Python, so scene reloading no longer depends on Python state at
- * all — which also means a user who shadows `print_info` can no longer break it.
- */
-export async function updatePythonEnvironment(demo) {
-    if (typeof window.pythonOutput !== 'function') return;
-
-    try {
-        const model = demo?.model;
-        if (!model) return;
-        const { actuatorNames } = readModelNames(model);
-        window.pythonOutput(`\nModel updated: nq=${model.nq} nv=${model.nv} nu=${model.nu} `
-            + `nbody=${model.nbody} ngeom=${model.ngeom}`);
-        if (actuatorNames.length) {
-            window.pythonOutput(`Actuators: ${actuatorNames.join(', ')}`);
-        } else {
-            window.pythonOutput('Actuators: (none)');
-        }
-    } catch (error) {
-        console.error('Error reporting the updated model:', error);
     }
 }
 
@@ -3325,7 +3261,7 @@ function reportPythonError(error) {
     // Pyodide's PythonError carries the exception class name on `.type`. Use it
     // rather than substring-matching the message, which is what misclassified errors.
     if (error && error.type === 'KeyboardInterrupt') {
-        window.pythonOutput('\n⏹ Stopped by user');
+        window.pythonOutput('\n⏹ Stopped by user', 'warn');
         return;
     }
 
@@ -3362,11 +3298,11 @@ function reportPythonError(error) {
     // user's — show everything rather than nothing.
     const detail = userFrames > 0 || kept.length ? kept : lines.filter((l) => l.trim());
 
-    window.pythonOutput('\n✗ Error');
-    for (const line of detail) window.pythonOutput(line);
+    window.pythonOutput('\n✗ Error', 'error');
+    for (const line of detail) window.pythonOutput(line, 'error');
     window.lastUserErrorLine = lastLine;
     if (lastLine !== null) {
-        window.pythonOutput(`  (in your script at line ${lastLine})`);
+        window.pythonOutput(`  (in your script at line ${lastLine})`, 'error');
     }
 }
 
@@ -3404,6 +3340,7 @@ function _refreshRunAvailability(demoRef) {
 }
 
 function _setRunning(isRunning) {
+    window._pythonIsRunning = isRunning;
     const runButton = document.getElementById('run-python');
     const stopButton = document.getElementById('stop-python');
     if (!runButton || !stopButton) return;
@@ -3417,15 +3354,7 @@ function _setRunning(isRunning) {
 }
 
 const STORAGE_KEY_SCRIPT = 'robospace_last_script';
-const DEFAULT_SCRIPT = `import time
-
-robot = get_robot()
-print("Moving UR5e arm to target [0.4, 0.0, 0.25]...")
-robot.arm.move_to([0.4, 0.0, 0.25])
-wait(1.5)
-print("Returning UR5e arm home...")
-robot.arm.home()
-`;
+const DEFAULT_SCRIPT = STARTER_SCRIPT;
 
 export function setupPythonIDE(demo) {
     const runButton = document.getElementById('run-python');
@@ -3436,11 +3365,12 @@ export function setupPythonIDE(demo) {
     const clearButton = document.getElementById('clear-python');
     const codeArea = document.getElementById('python-code');        // hidden fallback
     const outputArea = document.getElementById('python-output');
+    if (!outputArea.childElementCount) showConsoleWelcome(outputArea);
     const editorHost = document.getElementById('python-code-editor');
     const stopButton = document.getElementById('stop-python');
 
     const editorStorage = createEditorStorage(() => window.localStorage, () => {
-        window.pythonOutput('Browser storage is unavailable. Your edits work for this session; use Save to download a copy before closing the page.');
+        window.pythonOutput('Browser storage is unavailable. Your edits work for this session; use Save to download a copy before closing the page.', 'warn');
     });
 
     // ── CodeMirror editor ──────────────────────────────────────
@@ -3455,6 +3385,9 @@ export function setupPythonIDE(demo) {
         _saveTimer = setTimeout(() => {
             if (_currentMode === 'python') {
                 editorStorage.setItem(STORAGE_KEY_SCRIPT, getCode());
+            }
+            if (_blockEditor?.workspace) {
+                editorStorage.setItem('robospace_block_workspace', JSON.stringify(_blockEditor.serialize()));
             }
             window._roboDemo?.parentBridge?.emitDirty('script');
         }, 500);
@@ -3511,8 +3444,7 @@ export function setupPythonIDE(demo) {
         const current = getCode().trim();
         if (!current) return true;
         if (current === DEFAULT_SCRIPT.trim()) return true;
-        const starter = window._roboDemo?.challengeEvaluator?.activeChallenge?.starterPython;
-        return Boolean(starter) && current === starter.trim();
+        return false;
     };
 
     // Expose getter/setter/reset for top-level controls (Save, Import, Reset)
@@ -3553,8 +3485,8 @@ export function setupPythonIDE(demo) {
      * the old script — a divergence worse than the original bug. Refusing to
      * overwrite user content is the fix; suppressing the symptom is not.
      *
-     * The two deliberate callers — the Reset menu item (main.js) and a brand-new
-     * project (_handleNewProject) — pass nothing and still always reset.
+     * The Reset menu item passes nothing and always resets. New projects use
+     * freshEditorState so a cold IDE receives the same small starting point.
      *
      * @param {{onlyIfUntouched?: boolean}} [options]
      * @returns {boolean} whether the script was actually replaced.
@@ -3570,8 +3502,7 @@ export function setupPythonIDE(demo) {
             return true;
         }
         if (onlyIfUntouched && !isScriptUntouched()) return false;
-        const challengeStarter = window._roboDemo?.challengeEvaluator?.activeChallenge?.starterPython;
-        setCode(challengeStarter || DEFAULT_SCRIPT);
+        setCode(DEFAULT_SCRIPT);
         return true;
     };
 
@@ -3596,7 +3527,8 @@ export function setupPythonIDE(demo) {
         window._blockEditor = _blockEditor;
     }
 
-    const setEditorMode = (mode) => {
+    const setEditorMode = (mode, { silent = false } = {}) => {
+        const previousMode = _currentMode;
         mode = mode === 'blocks' ? 'blocks' : 'python';
         // Blockly loads from a CDN. When that is blocked the BlockEditor constructor
         // bails and leaves _blockEditor null, but this function used to show the
@@ -3604,8 +3536,8 @@ export function setupPythonIDE(demo) {
         // white panel with no editor, no blocks and no message. Because the mode is
         // persisted, it came back blank on every subsequent visit, with no way out
         // except clearing storage. Fall back to Python and say why.
-        if (mode === 'blocks' && !_blockEditor) {
-            window.pythonOutput('Blocks mode is unavailable: the Blockly library could not be loaded. Staying in the Python editor.');
+        if (mode === 'blocks' && !_blockEditor?.workspace) {
+            window.pythonOutput('Blocks mode is unavailable: the Blockly library could not be loaded. Staying in the Python editor.', 'warn');
             mode = 'python';
         }
         _currentMode = mode;
@@ -3636,17 +3568,60 @@ export function setupPythonIDE(demo) {
             codeArea.style.display = _editor ? 'none' : 'block';
             _editor?.focus();
         }
+        if (!silent && previousMode !== _currentMode) _onInput();
     };
 
     if (modeBtnPython) modeBtnPython.addEventListener('click', () => setEditorMode('python'));
     if (modeBtnBlocks) modeBtnBlocks.addEventListener('click', () => setEditorMode('blocks'));
 
     const initialMode = editorStorage.getItem('robospace_editor_mode') || 'python';
-    setEditorMode(initialMode);
+    const savedWorkspace = editorStorage.getItem('robospace_block_workspace');
+    if (savedWorkspace && _blockEditor?.workspace) {
+        try { _blockEditor.restore(JSON.parse(savedWorkspace)); }
+        catch (_) { window.pythonOutput('Saved blocks could not be loaded. Your cloud project can still restore its saved workspace.', 'warn'); }
+    }
+    setEditorMode(initialMode, { silent: true });
+
+    window.getEditorState = () => ({
+        mode: _currentMode,
+        python: _editor ? _editor.getValue() : codeArea.value,
+        workspace: _blockEditor?.workspace ? _blockEditor.serialize() : null,
+    });
+    window.restoreEditorState = (state, { silent = true } = {}) => {
+        if (!state || !['python', 'blocks'].includes(state.mode) || typeof state.python !== 'string') throw new Error('Invalid editor snapshot.');
+        if (state.mode === 'blocks' && !_blockEditor?.workspace) throw new Error('Blockly is unavailable; the saved blocks have not been discarded.');
+        const empty = { blocks: { languageVersion: 0, blocks: [] } };
+        if (_blockEditor?.workspace) _blockEditor.restore(state.workspace || empty);
+        clearTimeout(_saveTimer);
+        setEditorMode('python', { silent: true });
+        setCode(state.python, { silent: true });
+        setEditorMode(state.mode, { silent: true });
+        if (_blockEditor?.workspace) editorStorage.setItem('robospace_block_workspace', JSON.stringify(_blockEditor.serialize()));
+        delete window.__robospacePendingEditorState;
+        if (!silent) window._roboDemo?.parentBridge?.emitDirty('editor');
+        return true;
+    };
+    window.applyPythonProposal = text => window.restoreEditorState({ ...window.getEditorState(), mode: 'python', python: text }, { silent: false });
+    window.applyBlockProgram = program => {
+        if (!_blockEditor?.workspace) throw new Error('Blockly is unavailable.');
+        _blockEditor.applyProgram(program);
+        delete window.__robospacePendingEditorState;
+        setEditorMode('blocks', { silent: true });
+        _onInput();
+        return true;
+    };
+    if (window.__robospacePendingEditorState) {
+        const pending = window.__robospacePendingEditorState;
+        try { window.restoreEditorState(pending.editor); delete window.__robospacePendingEditorState; }
+        catch (error) { window.pythonOutput(`Could not restore the editor: ${error.message}`, 'error'); }
+    }
+    window._roboDemo?.parentBridge?.emitDirty('editor-ready');
 
     // Clear output
     if (clearButton) clearButton.addEventListener('click', () => {
         outputArea.innerHTML = '';
+        const status = document.getElementById('console-feedback');
+        if (status) status.textContent = 'Console cleared';
     });
 
     // Copy the whole buffer in one click.
@@ -3662,16 +3637,17 @@ export function setupPythonIDE(demo) {
         // innerText, not textContent: it honours line breaks between the divs,
         // where textContent would run every line together.
         const text = (outputArea.innerText || '').replace(/^OUTPUT\n?/, '').trim();
-        const flash = (msg) => {
-            const was = copyButton.textContent;
-            copyButton.textContent = msg;
-            setTimeout(() => { copyButton.textContent = was; }, 1200);
+        const flash = (msg, state = 'success') => {
+            copyButton.dataset.state = state;
+            const status = document.getElementById('console-feedback');
+            if (status) status.textContent = msg;
+            setTimeout(() => { delete copyButton.dataset.state; }, 1200);
         };
-        if (!text) { flash('empty'); return; }
+        if (!text) { flash('Console is empty', 'warn'); return; }
         try {
             if (navigator.clipboard && window.isSecureContext) {
                 await navigator.clipboard.writeText(text);
-                flash('copied');
+                flash('Console output copied');
                 return;
             }
         } catch { /* fall through to execCommand */ }
@@ -3687,9 +3663,9 @@ export function setupPythonIDE(demo) {
             ta.select();
             const ok = document.execCommand('copy');
             document.body.removeChild(ta);
-            flash(ok ? 'copied' : 'select it');
+            flash(ok ? 'Console output copied' : 'Select the console text to copy it', ok ? 'success' : 'warn');
         } catch {
-            flash('select it');
+            flash('Select the console text to copy it', 'warn');
         }
     });
 
@@ -3713,7 +3689,7 @@ export function setupPythonIDE(demo) {
         const code = getCode();
         if (!code.trim()) return;
 
-        editorStorage.setItem(STORAGE_KEY_SCRIPT, code);
+        editorStorage.setItem(STORAGE_KEY_SCRIPT, _editor ? _editor.getValue() : codeArea.value);
         window._roboDemo?.parentBridge?.emitDirty('script');
 
         if (_interruptBuffer) _interruptBuffer[0] = 0;
@@ -3721,10 +3697,8 @@ export function setupPythonIDE(demo) {
 
         window.lastUserErrorLine = null;
         outputArea.innerHTML = '';
-        window.pythonOutput("Running...\n");
         _setRunning(true);
         if (window.setSimStatus) window.setSimStatus('running');
-        demo.challengeEvaluator?.resetRun();
 
         try {
             try {
@@ -3733,12 +3707,11 @@ export function setupPythonIDE(demo) {
                 // Distinguish "that package does not exist in Pyodide" from a bug in
                 // the user's code; otherwise it surfaces as a mangled internal trace.
                 console.error(error);
-                window.pythonOutput(`\n✗ Could not load an imported package: ${error.message || error}`);
-                window.pythonOutput('  Pyodide ships a fixed set of packages; numpy is available, most PyPI packages are not.');
+                window.pythonOutput(`\n✗ Could not load an imported package: ${error.message || error}`, 'error');
+                window.pythonOutput('  Pyodide ships a fixed set of packages; numpy is available, most PyPI packages are not.', 'warn');
                 return;
             }
             await window.pyodide.runPythonAsync(code);
-            window.pythonOutput("\n✓ Execution completed");
         } catch (error) {
             reportPythonError(error);
             const errorLine = window.lastUserErrorLine;

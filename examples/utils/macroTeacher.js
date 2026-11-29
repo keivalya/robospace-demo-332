@@ -278,8 +278,7 @@ robot.wait(0.5)
     name: 'SO-101 Pick Cube',
     // `pythonScript` below is a PRIVILEGED TEACHER: it reads the cube's exact
     // pose and uses no cameras, and it never contacts the inference server. That
-    // is true of every entry in this table -- the dataset collector always runs
-    // a scripted policy, and says so at runtime ("Executing Teacher Macro").
+    // is true of every scripted teacher in this table.
     //
     // The VLA drives the same scene through a different entry point
     // (vla_control_loop_so101 / vla_benchmark). Sharing scene, randomisation and

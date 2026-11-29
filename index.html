@@ -19,7 +19,7 @@
     <script defer src="https://unpkg.com/blockly/blockly.min.js"></script>
     <script defer src="https://unpkg.com/blockly/python_compressed.js"></script>
     <script defer src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
-    <link rel="stylesheet" href="./style.css">
+    <link rel="stylesheet" href="./style.css?v=64">
 </head>
 
 <body>
@@ -150,13 +150,12 @@
             <div id="viewport-overlays">
                 <button id="camera-toggle-button" class="overlay-button" title="Toggle robot camera feed">📷 Camera</button>
                 <button id="plot-toggle-button" class="overlay-button" title="Toggle live joint plot">📈 Plot</button>
-                <button id="dataset-toggle-button" class="overlay-button" title="Toggle dataset collection pipeline (LeRobot)">📦 Dataset</button>
             </div>
             <div id="sim-footer">
                 <button id="pause-button" class="sim-control" title="Pause/Play (Space)" aria-label="Pause or play simulation">⏸</button>
                 <button id="reset-button" class="sim-control" title="Reset robot (R)" aria-label="Reset robot">↺</button>
             </div>
-            <script type="module" src="./examples/main.js?v=59"></script>
+            <script type="module" src="./examples/main.js?v=64"></script>
         </div>
 
         <!-- Vertical divider -->
@@ -180,11 +179,18 @@
             <div class="console-section">
                 <div class="console-header">
                     <span class="console-title">Console</span>
-                    <button id="copy-python" class="console-clear" title="Copy all console output to the clipboard">Copy</button>
-                    <button id="clear-python" class="console-clear">Clear</button>
+                    <span id="console-feedback" class="sr-only" role="status"></span>
+                    <div class="console-actions" role="group" aria-label="Console actions">
+                        <button id="copy-python" class="console-action" title="Copy console output" aria-label="Copy console output">
+                            <svg class="copy-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h4"/></svg>
+                            <svg class="copied-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                        </button>
+                        <button id="clear-python" class="console-action" title="Clear console" aria-label="Clear console">
+                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V4h6v2M5 6l1 14h12l1-14M10 10v6M14 10v6"/></svg>
+                        </button>
+                    </div>
                 </div>
                 <div id="python-output">
-                    <div class="output-label">OUTPUT</div>
                 </div>
             </div>
 

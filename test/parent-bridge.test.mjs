@@ -35,9 +35,11 @@ globalThis.window = {
   parent: { postMessage: (msg, origin) => sent.push({ msg, origin }) },
 };
 globalThis.document = { getElementById: () => null };
+window.getPythonScript = () => 'print_model()';
 
 const { ParentBridge } = await import('../examples/utils/ParentBridge.js');
 const realSceneWriter = await import('../examples/utils/sceneWriter.js');
+const { STARTER_SCRIPT } = await import('../examples/utils/starterProgram.js');
 
 // ─── assertions ─────────────────────────────────────────────────────────────
 
@@ -213,6 +215,19 @@ console.log('handshake');
   const { bridge } = newBridge();
   check(typed('READY').length === 1, 'HELLO from an allowed origin gets READY');
   check(bridge.parentOrigin === PARENT_ORIGIN, 'parent origin is locked in');
+  sent = [];
+  deliver('HELLO', { protocolVersion: 1 });
+  check(typed('READY').length === 1, 'recreated parent bridge receives READY again');
+  check(typed('READY')[0].payload.capabilities.includes('editor_state'), 'reconnect advertises editor state');
+  sent = [];
+  deliver('HELLO', {}, { origin: 'https://stranger.example' });
+  check(typed('READY').length === 0, 'reconnect cannot change locked origin');
+  window.location.search = '?bridgeNonce=reconnect_secret';
+  deliver('HELLO', { bridgeNonce: 'wrong' });
+  check(typed('READY').length === 0, 'reconnect still requires the original framing nonce');
+  deliver('HELLO', { bridgeNonce: 'reconnect_secret' });
+  check(typed('READY').length === 1, 'matching nonce reconnects the locked parent');
+  window.location.search = '';
   bridge.robotPack = null;
 }
 
@@ -587,7 +602,7 @@ console.log('\nsnapshot v2 — serialize');
   FS.writeFile('/working/custom_scenes/kitchen/assets/base.obj', new Uint8Array([1, 2, 3]));
 
   const snapNoPack = bridge.serializeSnapshot();
-  eq(snapNoPack.schemaVersion, 2, 'snapshots are written at schemaVersion 2');
+  eq(snapNoPack.schemaVersion, 3, 'snapshots are written at schemaVersion 3');
   eq(snapNoPack.robotPack, null, 'no pack reference when no pack is active');
   eq(snapNoPack.files.length, 3, 'without a pack every file is inlined, as in v1');
 
@@ -982,53 +997,59 @@ console.log('\nrobot load must not destroy the user script');
   await loadRobot();
   eq(currentScript, userScript, 'a user-edited script SURVIVES loading a robot');
 
-  // Explicit resets are unaffected: the user asked for those.
-  deliver('NEW_PROJECT', { projectId: 'fresh' });
-  await new Promise((r) => setTimeout(r, 20));
-  eq(currentScript, DEFAULT, 'a brand-new project still resets the script');
+  // A cold editor queues a minimal fresh state, without changing saved user work.
+  const freshId = deliver('NEW_PROJECT', { projectId: 'fresh' });
+  await waitForReply(freshId);
+  eq(window.__robospacePendingEditorState.editor.python, STARTER_SCRIPT, 'cold new project queues the short UR5e IK starter');
+  ok(STARTER_SCRIPT.startsWith('print("Hello, RoboSpace!")\n'), 'starter greets the user first');
+  ok(STARTER_SCRIPT.includes('robot.arm.move_to('), 'starter demonstrates an IK arm move');
+  eq(window.__robospacePendingEditorState.editor.mode, 'python', 'new projects start in Python mode');
+  eq(currentScript, userScript, 'cold reset does not touch the prior editor buffer');
+  let restoredFresh;
+  window.restoreEditorState = state => { restoredFresh = state; };
+  const warmId = deliver('NEW_PROJECT', { projectId: 'fresh-warm' });
+  await waitForReply(warmId);
+  eq(restoredFresh.python, STARTER_SCRIPT, 'warm new project restores the same minimal starter');
+  eq(window.__robospacePendingEditorState, undefined, 'warm reset clears queued editor state');
+  delete window.restoreEditorState;
 
   delete globalThis.window.resetPythonScript;
   delete globalThis.window.getPythonScript;
   delete globalThis.window.setPythonScript;
 }
 
-console.log('\nchallenge script persistence & lifecycle');
+console.log('\nstructured blocks and editor state');
 {
-  const { bridge, demo } = newBridge();
-  demo.startChallenge = () => true;
-
-  let currentScript = 'print("Moving UR5e arm to target [0.4, 0.0, 0.25]...")';
-  globalThis.window = globalThis.window || {};
-  globalThis.window.getPythonScript = () => currentScript;
-  globalThis.window.setPythonScript = (s) => { currentScript = s; };
-
-  // Case 1: Brand new project -> START_CHALLENGE sets starter code and emits dirty
-  deliver('NEW_PROJECT', { projectId: 'p1' });
-  const id1 = deliver('START_CHALLENGE', { challengeId: 'daily_waypoint_racer' });
-  const reply1 = repliesTo(id1)[0];
-  eq(reply1.type, 'CHALLENGE_STARTED', 'challenge started on fresh project');
-  check(currentScript.includes('Daily Challenge: Waypoint Racer'), 'fresh project gets challenge starter script');
-
-  // Case 2: Project loaded from snapshot with user code -> START_CHALLENGE does NOT overwrite user code
-  const userSolvedScript = '# User solved script\nrobot.move_to([0.35, 0.2, 0.45])\nrun(1.0)';
-  await bridge.applySnapshot({
-    schemaVersion: 2,
-    sceneName: 'universal_robots_ur5e',
-    entryXmlPath: 'universal_robots_ur5e/scene.xml',
-    script: userSolvedScript,
-  });
-  eq(currentScript, userSolvedScript, 'snapshot loaded user code into editor');
-
-  const id2 = deliver('START_CHALLENGE', { challengeId: 'daily_waypoint_racer' });
-  const reply2 = repliesTo(id2)[0];
-  eq(reply2.type, 'CHALLENGE_STARTED', 'challenge started on loaded project');
-  eq(currentScript, userSolvedScript, 'saved user script is NOT overwritten by challenge starter');
-
-  // Case 3: Explicit resetScript: true -> resets even when loaded from snapshot
-  const id3 = deliver('START_CHALLENGE', { challengeId: 'daily_waypoint_racer', resetScript: true });
-  const reply3 = repliesTo(id3)[0];
-  eq(reply3.type, 'CHALLENGE_STARTED', 'challenge started with resetScript');
-  check(currentScript.includes('Daily Challenge: Waypoint Racer'), 'starter script restored when resetScript is true');
+  const { demo, bridge } = newBridge();
+  delete window.__robospacePendingEditorState;
+  let applied = null;
+  window.applyBlockProgram = program => { applied = program; };
+  const program = { version: 1, statements: [{ type: 'robospace_sleep', fields: { SECONDS: 0.2 } }] };
+  const id = deliver('APPLY_SCENE', { blocks: program });
+  await waitForReply(id);
+  eq(repliesTo(id)[0]?.type, 'SCENE_OK', 'valid block proposal is accepted');
+  eq(applied, program, 'the structured workspace reaches the editor');
+  eq(repliesTo(id)[0]?.payload.blocksOnly, true, 'block proposal does not recompile or execute a controller');
+  const previous = applied;
+  const invalid = deliver('APPLY_SCENE', { blocks: { version: 1, statements: [{ type: 'unsupported' }] } });
+  await waitForReply(invalid);
+  eq(repliesTo(invalid)[0]?.type, 'ERROR', 'unsupported blocks are refused');
+  eq(applied, previous, 'a refused proposal preserves the prior blocks');
+  const state = { mode: 'blocks', python: '# separate Python', workspace: { blocks: { languageVersion: 0, blocks: [] } } };
+  window.getEditorState = () => state;
+  window.getPythonScript = () => "generated()";
+  const snapshot = bridge.serializeSnapshot();
+  eq(snapshot.editor, state, 'snapshot preserves workspace, mode and separate Python buffer');
+  let restored;
+  window.restoreEditorState = editor => { restored = editor; };
+  await bridge.applySnapshot({ schemaVersion: 3, entryXmlPath: 'universal_robots_ur5e/scene.xml', script: 'generated()', editor: state });
+  eq(restored, state, 'schema-v3 restore restores editable blocks');
+  window._pythonIsRunning = true;
+  let refused = false;
+  try { await bridge.applySnapshot(snapshot); } catch { refused = true; }
+  check(refused, 'restore refuses to replace a running controller');
+  window._pythonIsRunning = false;
+  delete window.getEditorState; delete window.restoreEditorState; delete window.applyBlockProgram;
 }
 
 console.log(`\n${failures} failure(s)`);

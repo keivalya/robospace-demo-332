@@ -27,11 +27,12 @@
     "test:sensors": "node --import ./test/register.mjs test/sensors-cameras.test.mjs",
     "test:framing": "node --import ./test/register.mjs test/camera-framing.test.mjs",
     "test:fetch": "node --import ./test/register.mjs test/fetch-retry.test.mjs",
-    "test:challenges": "node --import ./test/register.mjs test/challenge-evaluator.test.mjs",
-    "test:dataset": "node test/data-logger.test.mjs && node test/lerobot-exporter.test.mjs && node test/macro-teacher.test.mjs && node test/camera-capture.test.mjs",
     "test:analytics": "node test/analytics.test.mjs",
     "test:language": "python3 tools/check-language-match.py",
-    "test:editor-upload": "node --test test/editor-upload.test.mjs"
+    "test:editor-upload": "node --test test/editor-upload.test.mjs",
+    "test:block-program": "node --test test/block-program.test.mjs",
+    "test:camera": "node test/camera-capture.test.mjs",
+    "test:tasks": "node test/macro-teacher.test.mjs"
   },
   "repository": {
     "type": "git",
@@ -52,6 +53,7 @@
     "three": "^0.150.1"
   },
   "devDependencies": {
+    "blockly": "^13.5.0",
     "linkedom": "0.18.12"
   }
 }

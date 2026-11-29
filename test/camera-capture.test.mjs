@@ -6,8 +6,6 @@
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
 import { CameraViewer } from '../examples/utils/CameraViewer.js';
-import { DataRecorder } from '../examples/utils/dataLogger.js';
-import { LeRobotExporter } from '../examples/utils/lerobotExporter.js';
 
 let failures = 0;
 const ok = (m) => console.log(`  ok    ${m}`);
@@ -80,44 +78,6 @@ try {
   assert.ok(overheadIdx >= 0);
   cv.updateCamera(mockPandaSim, mockPandaModel, overheadIdx);
   ok('overhead top-down camera transforms correctly');
-
-  // 3. Test DataRecorder camera key resolution
-  const recorder = new DataRecorder({
-    fps: 30,
-    imageWidth: 224,
-    imageHeight: 224,
-  });
-
-  const demoMock = {
-    simulation: {
-      ctrl: new Float64Array([0.1, 0.2]),
-      qpos: new Float64Array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]),
-      qvel: new Float64Array([0.01, 0.02]),
-      xpos: new Float64Array([0, 0, 0, 0.5, 0.1, 0.6]),
-      xquat: new Float64Array([1, 0, 0, 0, 1, 0, 0, 0]),
-    },
-    model: { nu: 2, nbody: 2, nsite: 0 },
-    simClock: { time: 0.1, steps: 50 },
-    cameraViewer: cv,
-    renderer: null, // headless
-    scene: null,
-  };
-
-  recorder.startEpisode(0, 'test_task', 0);
-  recorder.recordFrame(demoMock, true);
-  recorder.endEpisode(true);
-
-  assert.ok(recorder.cameraName);
-  ok('DataRecorder persists resolved active camera name');
-
-  // 4. Test LeRobotExporter standardized camera key
-  const exporter = new LeRobotExporter(recorder);
-  const camKey = exporter.getCameraKey();
-  assert.ok(camKey.startsWith('observation.images.'));
-  const info = exporter.generateInfoJson();
-  assert.ok(info.features[camKey]);
-  assert.deepEqual(info.features[camKey].shape, [224, 224, 3]);
-  ok('LeRobotExporter standardized observation.images.<name> feature key');
 
   // 5. Test Gripper Camera and Overhead Camera are added even when native spectator cameras exist
   const multiCamModel = {

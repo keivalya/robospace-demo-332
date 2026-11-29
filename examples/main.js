@@ -6,8 +6,6 @@ import { downloadExampleScenesFolder, loadSceneFromURL, compileModel, getPositio
 import { loadMujocoModule as load_mujoco } from './utils/mujocoModule.js';
 import { LivePlotter } from './utils/LivePlotter.js';
 import { CameraViewer } from './utils/CameraViewer.js';
-import { ChallengeEvaluator } from './utils/ChallengeEvaluator.js';
-import { DatasetPipelineUI } from './utils/DatasetPipelineUI.js';
 import { ParentBridge } from './utils/ParentBridge.js';
 import { mujocoLogHooks } from './utils/mujocoLog.js';
 import { SimClock } from './utils/simClock.js';
@@ -351,14 +349,10 @@ export class RoboSpaceDemo {
 
     this.livePlotter = new LivePlotter();
     this.cameraViewer = new CameraViewer(this.container);
-    this.challengeEvaluator = new ChallengeEvaluator(this);
-    this.datasetPipelineUI = new DatasetPipelineUI(this, this.container);
 
     const camBtn = document.getElementById('camera-toggle-button');
     if (camBtn) this.cameraViewer.setToggleButton(camBtn);
 
-    const dataBtn = document.getElementById('dataset-toggle-button');
-    if (dataBtn) this.datasetPipelineUI.setToggleButton(dataBtn);
 
     // versioned() is passed in because ParentBridge lazily imports sceneWriter /
     // robotPacks for APPLY_SCENE, and a lazy import without the ?v=N serves stale.
@@ -708,10 +702,6 @@ export class RoboSpaceDemo {
       this.cameraViewer.onModelChanged(this.model, this.simulation);
     }
 
-    // Reset any active challenge markers on scene reload
-    if (this.challengeEvaluator) {
-      this.challengeEvaluator.stop();
-    }
   }
 
   /**
@@ -742,11 +732,6 @@ export class RoboSpaceDemo {
         this.showError(`Failed to load scene "${scene}": ${this.formatError(error)}`);
         if (this.setSimStatus) this.setSimStatus('error');
         throw error;
-      }
-
-      // Update Python environment
-      if (window.pyodide) {
-        await this.updatePythonEnvironment();
       }
 
       this._onSceneLoaded();
@@ -804,11 +789,6 @@ export class RoboSpaceDemo {
       console.error("Error setting up Python environment:", error);
       throw error;
     }
-  }
-
-  async updatePythonEnvironment() {
-    const { updatePythonEnvironment } = await import(versioned('./pythonIntegration.js'));
-    await updatePythonEnvironment(this);
   }
 
   showError(message) {
@@ -1037,9 +1017,6 @@ export class RoboSpaceDemo {
       if (this.cameraViewer) {
         this.cameraViewer.render(this.renderer, this.scene, this.simulation, this.model);
       }
-      if (this.challengeEvaluator) {
-        this.challengeEvaluator.sample(this.simulation, this.model);
-      }
       this._releaseFrameWaiters();
       return;
     }
@@ -1142,9 +1119,6 @@ export class RoboSpaceDemo {
     if (this.cameraViewer) {
       this.cameraViewer.render(this.renderer, this.scene, this.simulation, this.model);
     }
-    if (this.challengeEvaluator) {
-      this.challengeEvaluator.sample(this.simulation, this.model);
-    }
     this._releaseFrameWaiters();
   }
 
@@ -1215,13 +1189,6 @@ export class RoboSpaceDemo {
     }
   }
 
-  startChallenge(challengeId, onProgress, onComplete) {
-    return this.challengeEvaluator?.start(challengeId, onProgress, onComplete);
-  }
-
-  stopChallenge() {
-    this.challengeEvaluator?.stop();
-  }
 }
 
 setStage('constructing the simulator');

@@ -1,3 +1,5 @@
+import { blockProgramWorkspace } from './blockProgram.js';
+
 // BlockEditor.js — Dual-Mode Blockly Visual Editor for RoboSpace (Phase 3)
 // Defines custom blocks for robot control, converts blocks to Python targeting the high-level Robot API.
 
@@ -264,7 +266,7 @@ export class BlockEditor {
         pyGen['robospace_joint_set'] = function (block) {
             const joint = block.getFieldValue('JOINT');
             const angle = block.getFieldValue('ANGLE');
-            return `robot.get_joint("${joint}").set_angle(${angle})\n`;
+            return `robot.get_joint(${JSON.stringify(String(joint))}).set_angle(${angle})\n`;
         };
 
         pyGen['robospace_get_selected_body_pos'] = function () {
@@ -279,7 +281,7 @@ export class BlockEditor {
 
         pyGen['robospace_print'] = function (block) {
             const text = block.getFieldValue('TEXT');
-            return `print("${text}")\n`;
+            return `print(${JSON.stringify(String(text))})\n`;
         };
     }
 
@@ -396,10 +398,11 @@ export class BlockEditor {
 
         this.loadDefaultBlocks();
 
-        let _timer = null;
-        this.workspace.addChangeListener(() => {
-            clearTimeout(_timer);
-            _timer = setTimeout(() => {
+        this._changeTimer = null;
+        this.workspace.addChangeListener(event => {
+            if (event?.isUiEvent) return;
+            clearTimeout(this._changeTimer);
+            this._changeTimer = setTimeout(() => {
                 if (this.onPythonGenerated) {
                     const pyCode = this.generatePython();
                     this.onPythonGenerated(pyCode);
@@ -438,10 +441,36 @@ export class BlockEditor {
         }
     }
 
+    serialize() {
+        if (!this.workspace || !Blockly.serialization?.workspaces) throw new Error('Blocks are not ready.');
+        return Blockly.serialization.workspaces.save(this.workspace);
+    }
+
+    restore(state) {
+        if (!this.workspace || !Blockly.serialization?.workspaces) throw new Error('Blocks are not ready.');
+        if (!state || JSON.stringify(state).length > 256000) throw new Error('Invalid or oversized block workspace.');
+        // Validate in a headless workspace before changing the visible editor.
+        const probe = new Blockly.Workspace();
+        try {
+            Blockly.serialization.workspaces.load(state, probe);
+            if (probe.getAllBlocks(false).length > 500) throw new Error('Too many blocks.');
+            Blockly.Python.workspaceToCode(probe);
+        } finally { probe.dispose(); }
+        const previous = this.serialize();
+        clearTimeout(this._changeTimer);
+        Blockly.Events.disable();
+        try { Blockly.serialization.workspaces.load(state, this.workspace); }
+        catch (error) { Blockly.serialization.workspaces.load(previous, this.workspace); throw error; }
+        finally { Blockly.Events.enable(); }
+        this.resize();
+    }
+
+    applyProgram(program) { this.restore(blockProgramWorkspace(program)); }
+
     generatePython() {
         if (!this.workspace || !Blockly.Python) return '# Blockly not available';
         const bodyCode = Blockly.Python.workspaceToCode(this.workspace);
-        return `import time\n\nrobot = get_robot()\nprint("Moving UR5e arm to target [0.4, 0.0, 0.25]...")\n${bodyCode}`;
+        return `import time\n\nrobot = get_robot()\n${bodyCode}`;
     }
 
     resize() {

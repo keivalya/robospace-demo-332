@@ -7,12 +7,8 @@
  * different plant from the one the policy learned on. Whether the transfer
  * survives is an empirical question, and this is what answers it.
  *
- * Deliberately separate from DatasetPipelineUI: that exists to *record*
- * demonstrations, so it carries a DataRecorder, frame capture, and export
- * machinery that would only slow a benchmark down and muddy what is being
- * measured. The scene setup, domain randomization and success predicate are
- * reused from the same TEACHER_TASKS definitions, so a VLA number and a teacher
- * number are directly comparable.
+ * Scene setup, domain randomization and success predicates come from the
+ * built-in TEACHER_TASKS definitions.
  */
 
 import { TEACHER_TASKS } from './macroTeacher.js';

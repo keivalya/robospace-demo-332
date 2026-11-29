@@ -539,7 +539,7 @@ export class CameraViewer {
       // JPEG for anything crossing a network. A 256x256 PNG of a rendered scene
       // runs 3-5x larger than JPEG q85 at no visible quality cost, and the VLA
       // server decodes either. PNG stays the default so existing callers
-      // (thumbnails, LeRobot export) are unaffected.
+      // (thumbnails and inference frames) are unaffected.
       if (format === 'jpeg') {
         return this._offscreenCanvas.toDataURL('image/jpeg', 0.85);
       }
