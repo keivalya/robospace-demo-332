@@ -539,7 +539,7 @@ export class RoboSpaceDemo {
   }
 
   setupProgramControls() {
-    // Kebab dropdown menu (Examples / Reset code / Reload Env)
+    // Examples dropdown menu (Examples / Reset code / Reload Env)
     const menuBtn = document.getElementById('ide-menu-btn');
     const dropdown = document.getElementById('ide-menu-dropdown');
     const importBtn = document.getElementById('ide-import-btn');

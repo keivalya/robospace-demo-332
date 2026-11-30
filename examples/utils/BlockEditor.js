@@ -396,7 +396,11 @@ export class BlockEditor {
 
         this.workspace = Blockly.inject(this.containerEl, injectOptions);
 
-        this.loadDefaultBlocks();
+        // Blockly dispatches events asynchronously, after listeners are installed.
+        // Initial workspace creation must not look like a user's edit on load.
+        Blockly.Events.disable();
+        try { this.loadDefaultBlocks(); }
+        finally { Blockly.Events.enable(); }
 
         this._changeTimer = null;
         this.workspace.addChangeListener(event => {

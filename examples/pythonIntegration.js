@@ -3615,7 +3615,8 @@ export function setupPythonIDE(demo) {
         try { window.restoreEditorState(pending.editor); delete window.__robospacePendingEditorState; }
         catch (error) { window.pythonOutput(`Could not restore the editor: ${error.message}`, 'error'); }
     }
-    window._roboDemo?.parentBridge?.emitDirty('editor-ready');
+    // Loading the saved editor state is not a user edit. New projects already
+    // schedule their first save in the parent, including a cold pending editor.
 
     // Clear output
     if (clearButton) clearButton.addEventListener('click', () => {
