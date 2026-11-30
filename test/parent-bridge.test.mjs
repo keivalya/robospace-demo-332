@@ -1105,7 +1105,8 @@ console.log('\nguided lab target marker and run completion');
   eq(runMsg?.msg.payload?.sitePos, [0.402, 0.249, 0.348], 'RUN_COMPLETE sends raw MuJoCo site coordinates');
   eq(runMsg?.msg.payload?.ok, true, 'RUN_COMPLETE reports ok status');
 
-  // If kinematic playback is active, RUN_COMPLETE evaluates against playback.finalState
+  // If kinematic playback is active, RUN_COMPLETE evaluates against playback.finalState,
+  // samples sitePath along playback.frames, reports siteZAxis from site_xmat,
   // and restores the active playback qpos afterwards.
   demo.simulation.qpos = new Float64Array([0, 0]);
   demo.simulation.kinematics = () => {
@@ -1113,9 +1114,18 @@ console.log('\nguided lab target marker and run completion');
       0, 0, 0,
       demo.simulation.qpos[0], demo.simulation.qpos[1], 0.35,
     ]);
+    // Site 0 identity, site 1 rotated so local +Z points along +X ([1, 0, 0])
+    demo.simulation.site_xmat = new Float64Array([
+      1, 0, 0, 0, 1, 0, 0, 0, 1,
+      0, 0, 1, 0, 1, 0, -1, 0, 0,
+    ]);
   };
   demo.playback = {
-    frames: [new Float64Array([0, 0])],
+    frames: [
+      new Float64Array([0.4, -0.15]),
+      new Float64Array([0.4, 0.05]),
+      new Float64Array([0.4, 0.25]),
+    ],
     index: 0,
     finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
   };
@@ -1123,8 +1133,41 @@ console.log('\nguided lab target marker and run completion');
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
   const playbackRunMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
   eq(playbackRunMsg?.msg.payload?.sitePos, [0.4, 0.25, 0.35], 'RUN_COMPLETE reads playback.finalState when replay is active');
+  eq(playbackRunMsg?.msg.payload?.siteZAxis, [1, 0, 0], 'RUN_COMPLETE reports normalized local +Z axis from site_xmat');
+  eq(playbackRunMsg?.msg.payload?.sitePath, [
+    [0.4, -0.15, 0.35],
+    [0.4, 0.05, 0.35],
+    [0.4, 0.25, 0.35],
+  ], 'RUN_COMPLETE samples sitePath across playback frames');
   eq(Array.from(demo.simulation.qpos), [0, 0], 'RUN_COMPLETE restores active playback qpos after sampling');
   demo.playback = null;
+
+  // Multi-waypoint and orientation-arrow SET_LAB_TARGET normalization.
+  check(readyMsg?.msg.payload?.capabilities?.includes('lab_path'), 'READY advertises lab_path capability');
+  const wpId = deliver('SET_LAB_TARGET', {
+    waypoints: [
+      { pos: [0.4, -0.15, 0.35], radius: 0.05, reached: true },
+      { pos: [0.4, 0.25, 0.30], radius: 0.05, reached: false },
+    ],
+    reached: false,
+  });
+  await waitForReply(wpId);
+  eq(repliesTo(wpId)[0]?.type, 'LAB_TARGET_OK', 'multi-waypoint SET_LAB_TARGET replies LAB_TARGET_OK');
+  eq(markerCalls[markerCalls.length - 1]?.waypoints?.length, 2, 'normalized waypoints reach demo.setLabTarget');
+
+  const orientId = deliver('SET_LAB_TARGET', {
+    pos: [0.42, 0.1, 0.35],
+    radius: 0.04,
+    axisDir: [2, 0, 0],
+    reached: false,
+  });
+  await waitForReply(orientId);
+  eq(repliesTo(orientId)[0]?.type, 'LAB_TARGET_OK', 'axisDir SET_LAB_TARGET replies LAB_TARGET_OK');
+  eq(markerCalls[markerCalls.length - 1]?.axisDir, [1, 0, 0], 'axisDir is normalized to a unit vector');
+
+  const badAxisId = deliver('SET_LAB_TARGET', { pos: [0.42, 0.1, 0.35], axisDir: [0, 0, 0] });
+  await waitForReply(badAxisId);
+  eq(repliesTo(badAxisId)[0]?.payload?.code, 'INVALID_LAB_TARGET', 'zero-length axisDir is rejected');
 
   // Standalone bridge stays silent.
   sent.length = 0;

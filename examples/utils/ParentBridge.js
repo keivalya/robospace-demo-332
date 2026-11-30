@@ -321,7 +321,7 @@ export class ParentBridge {
       this._fire(this._onConnectedCbs);
       this._send('READY', {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target'],
+        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path'],
       });
       return;
     }
@@ -350,7 +350,7 @@ export class ParentBridge {
         if (nonce && data.payload?.bridgeNonce !== nonce) return;
         this._send('READY', {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target'],
+          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path'],
         });
         break;
       }
@@ -493,7 +493,7 @@ export class ParentBridge {
 
   emitRunComplete(report = {}) {
     if (this.standalone || !this.parentOrigin) return;
-    const { siteName, sitePos } = this._readEndEffectorSite();
+    const { siteName, sitePos, siteZAxis, sitePath } = this._readEndEffectorSite();
     this._send('RUN_COMPLETE', {
       projectId: this.projectId,
       ok: Boolean(report.ok),
@@ -502,6 +502,8 @@ export class ParentBridge {
       scene: this.demo?.params?.scene || null,
       siteName,
       sitePos,
+      siteZAxis,
+      sitePath,
       simTime: this.demo?.simClock?.time ?? null,
       error: report.error ? String(report.error).slice(0, 300) : null,
     });
@@ -511,45 +513,89 @@ export class ParentBridge {
     const model = this.demo?.model;
     const sim = this.demo?.simulation;
     if (!model || !sim || !sim.site_xpos || !(model.nsite > 0)) {
-      return { siteName: null, sitePos: null };
+      return { siteName: null, sitePos: null, siteZAxis: null, sitePath: [] };
     }
+    const decoder = new TextDecoder('utf-8');
+    let chosenIdx = 0;
+    let chosenName = 'site_0';
+    const namesBuf = model.names;
+    const adrArr = model.name_siteadr;
+    if (namesBuf && adrArr) {
+      for (let i = 0; i < model.nsite; i++) {
+        const start = adrArr[i];
+        let end = start;
+        while (end < namesBuf.length && namesBuf[end] !== 0) end++;
+        const decoded = end > start ? decoder.decode(namesBuf.subarray(start, end)) : `site_${i}`;
+        if (i === 0) chosenName = decoded;
+        if (decoded === 'attachment_site') {
+          chosenIdx = i;
+          chosenName = decoded;
+          break;
+        }
+      }
+    }
+
+    const base = chosenIdx * 3;
+    const matBase = chosenIdx * 9;
+    const readCurrentPos = () => {
+      if (base + 2 >= sim.site_xpos.length) return null;
+      const p = [sim.site_xpos[base], sim.site_xpos[base + 1], sim.site_xpos[base + 2]];
+      return p.every((v) => Number.isFinite(v)) ? p : null;
+    };
+    const readCurrentZAxis = () => {
+      if (!sim.site_xmat || matBase + 8 >= sim.site_xmat.length) return null;
+      // Row-major 3x3 rotation matrix: column 2 is local +Z in world frame.
+      const z = [sim.site_xmat[matBase + 2], sim.site_xmat[matBase + 5], sim.site_xmat[matBase + 8]];
+      const len = Math.hypot(z[0], z[1], z[2]);
+      if (!Number.isFinite(len) || !(len > 1e-6)) return null;
+      return [z[0] / len, z[1] / len, z[2] / len];
+    };
+
     // Synchronous motion queues kinematic replay frames while storing the true
-    // post-script state in playback.finalState. Evaluate against finalState if
-    // a rAF tick has already overwritten sim.qpos with an earlier replay frame.
-    const finalQpos = this.demo?.playback?.finalState?.qpos;
+    // post-script state in playback.finalState. Sample the trajectory (up to 64
+    // evenly spaced frames) and the exact final pose, then restore sim.qpos so
+    // ongoing replay is untouched.
+    const playback = this.demo?.playback;
+    const finalQpos = playback?.finalState?.qpos;
+    const frames = Array.isArray(playback?.frames) ? playback.frames : null;
+    const canRestoreQpos = Boolean(sim.qpos && typeof sim.qpos.set === 'function');
     let savedQpos = null;
     try {
-      if (finalQpos && sim.qpos && finalQpos.length === sim.qpos.length) {
+      const sitePath = [];
+      if (canRestoreQpos && (finalQpos || (frames && frames.length > 0))) {
         savedQpos = Float64Array.from(sim.qpos);
-        sim.qpos.set(finalQpos);
       }
-      if (typeof sim.kinematics === 'function') sim.kinematics();
-    } catch (_) {}
-    try {
-      const decoder = new TextDecoder('utf-8');
-      let chosenIdx = 0;
-      let chosenName = 'site_0';
-      const namesBuf = model.names;
-      const adrArr = model.name_siteadr;
-      if (namesBuf && adrArr) {
-        for (let i = 0; i < model.nsite; i++) {
-          const start = adrArr[i];
-          let end = start;
-          while (end < namesBuf.length && namesBuf[end] !== 0) end++;
-          const decoded = end > start ? decoder.decode(namesBuf.subarray(start, end)) : `site_${i}`;
-          if (i === 0) chosenName = decoded;
-          if (decoded === 'attachment_site') {
-            chosenIdx = i;
-            chosenName = decoded;
-            break;
+
+      if (savedQpos && frames && frames.length > 0 && typeof sim.kinematics === 'function') {
+        const MAX_SAMPLES = 64;
+        const step = Math.max(1, Math.ceil(frames.length / MAX_SAMPLES));
+        for (let i = 0; i < frames.length; i += step) {
+          const q = frames[i];
+          if (q && q.length === sim.qpos.length) {
+            sim.qpos.set(q);
+            sim.kinematics();
+            const p = readCurrentPos();
+            if (p) sitePath.push(p);
           }
         }
       }
-      const base = chosenIdx * 3;
-      if (base + 2 >= sim.site_xpos.length) return { siteName: chosenName, sitePos: null };
-      const pos = [sim.site_xpos[base], sim.site_xpos[base + 1], sim.site_xpos[base + 2]];
-      if (pos.some((v) => !Number.isFinite(v))) return { siteName: chosenName, sitePos: null };
-      return { siteName: chosenName, sitePos: pos };
+
+      if (savedQpos && finalQpos && finalQpos.length === sim.qpos.length) {
+        sim.qpos.set(finalQpos);
+      }
+      try {
+        if (typeof sim.kinematics === 'function') sim.kinematics();
+      } catch (_) {}
+
+      const sitePos = readCurrentPos();
+      const siteZAxis = readCurrentZAxis();
+      if (sitePos) {
+        const last = sitePath[sitePath.length - 1];
+        if (!last || Math.hypot(last[0] - sitePos[0], last[1] - sitePos[1], last[2] - sitePos[2]) > 1e-5) {
+          sitePath.push(sitePos);
+        }
+      }
+      return { siteName: chosenName, sitePos, siteZAxis, sitePath };
     } finally {
       if (savedQpos && sim.qpos) {
         try {
