@@ -493,7 +493,7 @@ export class ParentBridge {
 
   emitRunComplete(report = {}) {
     if (this.standalone || !this.parentOrigin) return;
-    const { siteName, sitePos, siteZAxis, sitePath } = this._readEndEffectorSite();
+    const { siteName, sitePos, siteZAxis, sitePath, bodies, bodyMaxZ } = this._readEndEffectorSite();
     this._send('RUN_COMPLETE', {
       projectId: this.projectId,
       ok: Boolean(report.ok),
@@ -504,6 +504,8 @@ export class ParentBridge {
       sitePos,
       siteZAxis,
       sitePath,
+      bodies,
+      bodyMaxZ,
       simTime: this.demo?.simClock?.time ?? null,
       error: report.error ? String(report.error).slice(0, 300) : null,
     });
@@ -512,20 +514,24 @@ export class ParentBridge {
   _readEndEffectorSite() {
     const model = this.demo?.model;
     const sim = this.demo?.simulation;
-    if (!model || !sim || !sim.site_xpos || !(model.nsite > 0)) {
-      return { siteName: null, sitePos: null, siteZAxis: null, sitePath: [] };
+    if (!model || !sim) {
+      return { siteName: null, sitePos: null, siteZAxis: null, sitePath: [], bodies: {}, bodyMaxZ: {} };
     }
     const decoder = new TextDecoder('utf-8');
+    const decodeName = (buf, adrArr, i, fallback) => {
+      if (!buf || !adrArr) return fallback;
+      const start = adrArr[i];
+      let end = start;
+      while (end < buf.length && buf[end] !== 0) end++;
+      return end > start ? decoder.decode(buf.subarray(start, end)) : fallback;
+    };
+
+    const hasSites = Boolean(sim.site_xpos && model.nsite > 0);
     let chosenIdx = 0;
-    let chosenName = 'site_0';
-    const namesBuf = model.names;
-    const adrArr = model.name_siteadr;
-    if (namesBuf && adrArr) {
+    let chosenName = hasSites ? 'site_0' : null;
+    if (hasSites && model.names && model.name_siteadr) {
       for (let i = 0; i < model.nsite; i++) {
-        const start = adrArr[i];
-        let end = start;
-        while (end < namesBuf.length && namesBuf[end] !== 0) end++;
-        const decoded = end > start ? decoder.decode(namesBuf.subarray(start, end)) : `site_${i}`;
+        const decoded = decodeName(model.names, model.name_siteadr, i, `site_${i}`);
         if (i === 0) chosenName = decoded;
         if (decoded === 'attachment_site') {
           chosenIdx = i;
@@ -535,20 +541,50 @@ export class ParentBridge {
       }
     }
 
+    // Collect named non-world bodies (capped at 32) so manipulation labs such as
+    // Panda pick-and-place can check object placement and peak lift height.
+    const namedBodies = [];
+    if (model.nbody > 1 && model.names && model.name_bodyadr) {
+      for (let b = 1; b < model.nbody && namedBodies.length < 32; b++) {
+        const name = decodeName(model.names, model.name_bodyadr, b, '');
+        if (name && name !== 'world') namedBodies.push([b, name]);
+      }
+    }
+
     const base = chosenIdx * 3;
     const matBase = chosenIdx * 9;
     const readCurrentPos = () => {
-      if (base + 2 >= sim.site_xpos.length) return null;
+      if (!hasSites || base + 2 >= sim.site_xpos.length) return null;
       const p = [sim.site_xpos[base], sim.site_xpos[base + 1], sim.site_xpos[base + 2]];
       return p.every((v) => Number.isFinite(v)) ? p : null;
     };
     const readCurrentZAxis = () => {
-      if (!sim.site_xmat || matBase + 8 >= sim.site_xmat.length) return null;
+      if (!hasSites || !sim.site_xmat || matBase + 8 >= sim.site_xmat.length) return null;
       // Row-major 3x3 rotation matrix: column 2 is local +Z in world frame.
       const z = [sim.site_xmat[matBase + 2], sim.site_xmat[matBase + 5], sim.site_xmat[matBase + 8]];
       const len = Math.hypot(z[0], z[1], z[2]);
       if (!Number.isFinite(len) || !(len > 1e-6)) return null;
       return [z[0] / len, z[1] / len, z[2] / len];
+    };
+    const recordBodyMaxZ = (maxMap) => {
+      if (!sim.xpos) return;
+      for (const [b, name] of namedBodies) {
+        const z = sim.xpos[b * 3 + 2];
+        if (Number.isFinite(z) && (maxMap[name] === undefined || z > maxMap[name])) {
+          maxMap[name] = z;
+        }
+      }
+    };
+    const readCurrentBodies = () => {
+      const out = {};
+      if (!sim.xpos) return out;
+      for (const [b, name] of namedBodies) {
+        const bi = b * 3;
+        if (bi + 2 >= sim.xpos.length) continue;
+        const p = [sim.xpos[bi], sim.xpos[bi + 1], sim.xpos[bi + 2]];
+        if (p.every((v) => Number.isFinite(v))) out[name] = p;
+      }
+      return out;
     };
 
     // Synchronous motion queues kinematic replay frames while storing the true
@@ -562,6 +598,7 @@ export class ParentBridge {
     let savedQpos = null;
     try {
       const sitePath = [];
+      const bodyMaxZ = {};
       if (canRestoreQpos && (finalQpos || (frames && frames.length > 0))) {
         savedQpos = Float64Array.from(sim.qpos);
       }
@@ -576,6 +613,7 @@ export class ParentBridge {
             sim.kinematics();
             const p = readCurrentPos();
             if (p) sitePath.push(p);
+            recordBodyMaxZ(bodyMaxZ);
           }
         }
       }
@@ -589,13 +627,15 @@ export class ParentBridge {
 
       const sitePos = readCurrentPos();
       const siteZAxis = readCurrentZAxis();
+      const bodies = readCurrentBodies();
+      recordBodyMaxZ(bodyMaxZ);
       if (sitePos) {
         const last = sitePath[sitePath.length - 1];
         if (!last || Math.hypot(last[0] - sitePos[0], last[1] - sitePos[1], last[2] - sitePos[2]) > 1e-5) {
           sitePath.push(sitePos);
         }
       }
-      return { siteName: chosenName, sitePos, siteZAxis, sitePath };
+      return { siteName: chosenName, sitePos, siteZAxis, sitePath, bodies, bodyMaxZ };
     } finally {
       if (savedQpos && sim.qpos) {
         try {
@@ -1034,7 +1074,10 @@ export class ParentBridge {
       window.applyBlockProgram(blockProgram);
     }
     if (typeof script === 'string' && !this._setScript(script)) {
-      console.warn('[ParentBridge] scene applied but the Python editor was not ready for the script');
+      // On cold boot, APPLY_SCENE can finish before setupPythonIDE registers
+      // window.setPythonScript; queue the editor state so startup restores it.
+      const editor = { ...freshEditorState(), python: script };
+      window.__robospacePendingEditorState = { script, editor };
     }
 
     // Hands the result to the parent's existing DIRTY → autosave chain; the agent

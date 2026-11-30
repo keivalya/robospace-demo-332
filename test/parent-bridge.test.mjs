@@ -1169,6 +1169,55 @@ console.log('\nguided lab target marker and run completion');
   await waitForReply(badAxisId);
   eq(repliesTo(badAxisId)[0]?.payload?.code, 'INVALID_LAB_TARGET', 'zero-length axisDir is rejected');
 
+  // Named body positions & peak lift Z are reported even on site-less models (like Franka Panda).
+  const bodyNamesBytes = new TextEncoder().encode('world\0cube\0');
+  demo.model = {
+    ...demo.model,
+    nsite: 0,
+    nbody: 2,
+    names: bodyNamesBytes,
+    name_bodyadr: [0, 6],
+  };
+  demo.simulation.site_xpos = new Float64Array(0);
+  demo.simulation.qpos = new Float64Array([0.5, 0.0, 0.025]);
+  demo.simulation.kinematics = () => {
+    demo.simulation.xpos = new Float64Array([
+      0, 0, 0,
+      demo.simulation.qpos[0], demo.simulation.qpos[1], demo.simulation.qpos[2],
+    ]);
+  };
+  demo.playback = {
+    frames: [
+      new Float64Array([0.5, 0.0, 0.025]),
+      new Float64Array([0.45, 0.12, 0.22]),
+      new Float64Array([0.4, 0.25, 0.025]),
+    ],
+    index: 0,
+    finalState: { qpos: new Float64Array([0.4, 0.25, 0.025]), qvel: new Float64Array([0, 0, 0]) },
+  };
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  const bodyRunMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
+  eq(bodyRunMsg?.msg.payload?.bodies?.cube, [0.4, 0.25, 0.025], 'RUN_COMPLETE reports named body final position');
+  eq(bodyRunMsg?.msg.payload?.bodyMaxZ?.cube, 0.22, 'RUN_COMPLETE tracks peak lift Z across playback frames');
+  demo.playback = null;
+
+  // Cold APPLY_SCENE with files + script queues pending editor state when editor is not ready yet.
+  const prevSetScript = window.setPythonScript;
+  delete window.setPythonScript;
+  delete window.__robospacePendingEditorState;
+  const coldApplyId = deliver('APPLY_SCENE', {
+    sceneName: 'cold_lab_scene',
+    files: [{ path: 'scene.xml', content: SCENE_XML }],
+    script: '# cold lab starter\nprint("hi")\n',
+    settle: false,
+  });
+  await waitForReply(coldApplyId);
+  eq(repliesTo(coldApplyId)[0]?.type, 'SCENE_OK', 'cold APPLY_SCENE with script succeeds');
+  eq(window.__robospacePendingEditorState?.editor?.python, '# cold lab starter\nprint("hi")\n', 'cold APPLY_SCENE queues script for IDE startup');
+  window.setPythonScript = prevSetScript;
+  delete window.__robospacePendingEditorState;
+
   // Standalone bridge stays silent.
   sent.length = 0;
   bridge.standalone = true;
