@@ -19,6 +19,7 @@ import { resolveEntryXmlPath, snapshotSceneDir, assertSafePackId, safeRelativePa
 import { fetchBytesWithRetry } from './fetchRetry.js';
 import { validateBlockProgram } from './blockProgram.js';
 import { freshEditorState } from './starterProgram.js';
+import { normalizeLabTarget } from './labTargetMarker.js';
 
 const PROTOCOL_VERSION = 1;
 const HELLO_TIMEOUT_MS = 1500;
@@ -320,7 +321,7 @@ export class ParentBridge {
       this._fire(this._onConnectedCbs);
       this._send('READY', {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program'],
+        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target'],
       });
       return;
     }
@@ -349,7 +350,7 @@ export class ParentBridge {
         if (nonce && data.payload?.bridgeNonce !== nonce) return;
         this._send('READY', {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program'],
+          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target'],
         });
         break;
       }
@@ -454,6 +455,20 @@ export class ParentBridge {
         }, data.id);
         break;
       }
+      case 'SET_LAB_TARGET': {
+        try {
+          const target = normalizeLabTarget(data.payload);
+          this.demo.setLabTarget?.(target);
+          this._send('LAB_TARGET_OK', { projectId: this.projectId, target }, data.id);
+        } catch (err) {
+          this._send('ERROR', {
+            code: 'INVALID_LAB_TARGET',
+            message: String(err?.message || err),
+            recoverable: true,
+          }, data.id);
+        }
+        break;
+      }
       default:
         // Unknown but well-formed message — ignore.
         break;
@@ -474,6 +489,75 @@ export class ParentBridge {
     if (this.standalone || !this.parentOrigin) return;
     const dataUrl = this._captureThumbnail();
     if (dataUrl) this._send('THUMBNAIL', { projectId: this.projectId, thumbnailDataUrl: dataUrl });
+  }
+
+  emitRunComplete(report = {}) {
+    if (this.standalone || !this.parentOrigin) return;
+    const { siteName, sitePos } = this._readEndEffectorSite();
+    this._send('RUN_COMPLETE', {
+      projectId: this.projectId,
+      ok: Boolean(report.ok),
+      stopped: Boolean(report.stopped),
+      mode: report.mode === 'blocks' ? 'blocks' : 'python',
+      scene: this.demo?.params?.scene || null,
+      siteName,
+      sitePos,
+      simTime: this.demo?.simClock?.time ?? null,
+      error: report.error ? String(report.error).slice(0, 300) : null,
+    });
+  }
+
+  _readEndEffectorSite() {
+    const model = this.demo?.model;
+    const sim = this.demo?.simulation;
+    if (!model || !sim || !sim.site_xpos || !(model.nsite > 0)) {
+      return { siteName: null, sitePos: null };
+    }
+    // Synchronous motion queues kinematic replay frames while storing the true
+    // post-script state in playback.finalState. Evaluate against finalState if
+    // a rAF tick has already overwritten sim.qpos with an earlier replay frame.
+    const finalQpos = this.demo?.playback?.finalState?.qpos;
+    let savedQpos = null;
+    try {
+      if (finalQpos && sim.qpos && finalQpos.length === sim.qpos.length) {
+        savedQpos = Float64Array.from(sim.qpos);
+        sim.qpos.set(finalQpos);
+      }
+      if (typeof sim.kinematics === 'function') sim.kinematics();
+    } catch (_) {}
+    try {
+      const decoder = new TextDecoder('utf-8');
+      let chosenIdx = 0;
+      let chosenName = 'site_0';
+      const namesBuf = model.names;
+      const adrArr = model.name_siteadr;
+      if (namesBuf && adrArr) {
+        for (let i = 0; i < model.nsite; i++) {
+          const start = adrArr[i];
+          let end = start;
+          while (end < namesBuf.length && namesBuf[end] !== 0) end++;
+          const decoded = end > start ? decoder.decode(namesBuf.subarray(start, end)) : `site_${i}`;
+          if (i === 0) chosenName = decoded;
+          if (decoded === 'attachment_site') {
+            chosenIdx = i;
+            chosenName = decoded;
+            break;
+          }
+        }
+      }
+      const base = chosenIdx * 3;
+      if (base + 2 >= sim.site_xpos.length) return { siteName: chosenName, sitePos: null };
+      const pos = [sim.site_xpos[base], sim.site_xpos[base + 1], sim.site_xpos[base + 2]];
+      if (pos.some((v) => !Number.isFinite(v))) return { siteName: chosenName, sitePos: null };
+      return { siteName: chosenName, sitePos: pos };
+    } finally {
+      if (savedQpos && sim.qpos) {
+        try {
+          sim.qpos.set(savedQpos);
+          if (typeof sim.kinematics === 'function') sim.kinematics();
+        } catch (_) {}
+      }
+    }
   }
 
   _captureThumbnail() {
@@ -763,8 +847,8 @@ export class ParentBridge {
     await this.applySnapshot(snapshot);
   }
 
-  async _handleNewProject(_payload) {
-    // Reset to the default built-in scene + default script.
+  async _handleNewProject(payload) {
+    // Reset to the default built-in scene + default script (or lab starter script).
     const defaultScene = 'universal_robots_ur5e/scene.xml';
     this.demo.params.scene = defaultScene;
     this._ensureSceneOption('Universal Robots UR5e', defaultScene);
@@ -774,6 +858,9 @@ export class ParentBridge {
 
     // A new project always starts small, including when Python is still booting.
     const editor = freshEditorState();
+    if (typeof payload?.script === 'string' && payload.script.length <= 32768) {
+      editor.python = payload.script;
+    }
     window.__robospacePendingEditorState = { script: editor.python, editor };
     if (typeof window.restoreEditorState === 'function') {
       window.restoreEditorState(editor);

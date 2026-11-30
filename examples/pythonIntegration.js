@@ -3701,6 +3701,8 @@ export function setupPythonIDE(demo) {
         _setRunning(true);
         if (window.setSimStatus) window.setSimStatus('running');
 
+        let runOk = false;
+        let runError = null;
         try {
             try {
                 await window.pyodide.loadPackagesFromImports(code);
@@ -3708,12 +3710,15 @@ export function setupPythonIDE(demo) {
                 // Distinguish "that package does not exist in Pyodide" from a bug in
                 // the user's code; otherwise it surfaces as a mangled internal trace.
                 console.error(error);
+                runError = error?.message || String(error);
                 window.pythonOutput(`\n✗ Could not load an imported package: ${error.message || error}`, 'error');
                 window.pythonOutput('  Pyodide ships a fixed set of packages; numpy is available, most PyPI packages are not.', 'warn');
                 return;
             }
             await window.pyodide.runPythonAsync(code);
+            runOk = true;
         } catch (error) {
+            runError = error?.message || String(error);
             reportPythonError(error);
             const errorLine = window.lastUserErrorLine;
             if (_currentMode === 'python' && Number.isInteger(errorLine) && errorLine > 0) {
@@ -3736,9 +3741,16 @@ export function setupPythonIDE(demo) {
         } finally {
             // Flush a trailing partial line, e.g. print("x", end="") before a throw.
             try { window.pyodide.runPython('import sys; sys.stdout.flush(); sys.stderr.flush()'); } catch (_) { }
+            const wasStopped = Boolean(window._pythonShouldStop);
             _setRunning(false);
             window._pythonShouldStop = false;
             if (window.setSimStatus) window.setSimStatus('ready');
+            window._roboDemo?.parentBridge?.emitRunComplete?.({
+                ok: runOk && !wasStopped,
+                stopped: wasStopped,
+                mode: _currentMode,
+                error: runError,
+            });
         }
     });
 

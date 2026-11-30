@@ -7,6 +7,7 @@ import { loadMujocoModule as load_mujoco } from './utils/mujocoModule.js';
 import { LivePlotter } from './utils/LivePlotter.js';
 import { CameraViewer } from './utils/CameraViewer.js';
 import { ParentBridge } from './utils/ParentBridge.js';
+import { applyLabTargetMarker } from './utils/labTargetMarker.js';
 import { mujocoLogHooks } from './utils/mujocoLog.js';
 import { SimClock } from './utils/simClock.js';
 import {
@@ -748,6 +749,10 @@ export class RoboSpaceDemo {
 
     this._loadQueue = nextPromise.catch(() => {});
     await nextPromise;
+  }
+
+  setLabTarget(spec) {
+    this._labTargetGroup = applyLabTargetMarker(THREE, this.scene, this._labTargetGroup, spec);
   }
 
   async init() {

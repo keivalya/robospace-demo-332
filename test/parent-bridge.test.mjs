@@ -1052,5 +1052,86 @@ console.log('\nstructured blocks and editor state');
   delete window.getEditorState; delete window.restoreEditorState; delete window.applyBlockProgram;
 }
 
+console.log('\nguided lab target marker and run completion');
+{
+  const { demo, bridge } = newBridge();
+  const readyMsg = sent.find((entry) => entry.msg.type === 'READY');
+  check(readyMsg?.msg.payload?.capabilities?.includes('lab_target'), 'READY advertises lab_target capability');
+
+  const markerCalls = [];
+  demo.setLabTarget = (spec) => { markerCalls.push(spec); };
+
+  // Positive control: valid target sets the 3D marker and replies LAB_TARGET_OK.
+  const setId = deliver('SET_LAB_TARGET', { pos: [0.4, 0.25, 0.35], radius: 0.04, reached: false });
+  await waitForReply(setId);
+  eq(repliesTo(setId)[0]?.type, 'LAB_TARGET_OK', 'SET_LAB_TARGET replies LAB_TARGET_OK');
+  eq(markerCalls[0], { pos: [0.4, 0.25, 0.35], radius: 0.04, reached: false }, 'normalized target reaches demo.setLabTarget');
+
+  // Clearing the marker with pos: null succeeds cleanly.
+  const clearId = deliver('SET_LAB_TARGET', { pos: null });
+  await waitForReply(clearId);
+  eq(repliesTo(clearId)[0]?.type, 'LAB_TARGET_OK', 'clearing lab target replies LAB_TARGET_OK');
+  eq(markerCalls[1], null, 'clearing passes null to demo.setLabTarget');
+
+  // Malformed payload is rejected with INVALID_LAB_TARGET and does not touch the marker.
+  const badId = deliver('SET_LAB_TARGET', { pos: [0.4, Number.NaN, 0.35] });
+  await waitForReply(badId);
+  eq(repliesTo(badId)[0]?.type, 'ERROR', 'non-finite target coordinates are rejected');
+  eq(repliesTo(badId)[0]?.payload?.code, 'INVALID_LAB_TARGET', 'rejection carries INVALID_LAB_TARGET code');
+  eq(markerCalls.length, 2, 'rejected payload does not call demo.setLabTarget');
+
+  // NEW_PROJECT accepts an optional custom starter script without breaking default calls.
+  delete window.__robospacePendingEditorState;
+  const customScript = 'robot.arm.move_to([0.4, 0.0, 0.35])\nrun(0.6)\n';
+  const labNewId = deliver('NEW_PROJECT', { projectId: 'lab:ur5e-target', script: customScript });
+  await waitForReply(labNewId);
+  eq(window.__robospacePendingEditorState?.editor?.python, customScript, 'NEW_PROJECT queues custom lab starter script when provided');
+
+  // RUN_COMPLETE decodes attachment_site and reports raw MuJoCo coordinates.
+  const siteNamesBytes = new TextEncoder().encode('other_site\0attachment_site\0');
+  demo.model = {
+    ...demo.model,
+    nsite: 2,
+    names: siteNamesBytes,
+    name_siteadr: [0, 11],
+  };
+  demo.simulation.site_xpos = new Float64Array([0.1, 0.2, 0.3, 0.402, 0.249, 0.348]);
+  demo.simClock = { time: 1.6 };
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  const runMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
+  check(Boolean(runMsg), 'emitRunComplete posts RUN_COMPLETE to locked parent');
+  eq(runMsg?.msg.payload?.siteName, 'attachment_site', 'RUN_COMPLETE selects attachment_site over earlier sites');
+  eq(runMsg?.msg.payload?.sitePos, [0.402, 0.249, 0.348], 'RUN_COMPLETE sends raw MuJoCo site coordinates');
+  eq(runMsg?.msg.payload?.ok, true, 'RUN_COMPLETE reports ok status');
+
+  // If kinematic playback is active, RUN_COMPLETE evaluates against playback.finalState
+  // and restores the active playback qpos afterwards.
+  demo.simulation.qpos = new Float64Array([0, 0]);
+  demo.simulation.kinematics = () => {
+    demo.simulation.site_xpos = new Float64Array([
+      0, 0, 0,
+      demo.simulation.qpos[0], demo.simulation.qpos[1], 0.35,
+    ]);
+  };
+  demo.playback = {
+    frames: [new Float64Array([0, 0])],
+    index: 0,
+    finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
+  };
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  const playbackRunMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
+  eq(playbackRunMsg?.msg.payload?.sitePos, [0.4, 0.25, 0.35], 'RUN_COMPLETE reads playback.finalState when replay is active');
+  eq(Array.from(demo.simulation.qpos), [0, 0], 'RUN_COMPLETE restores active playback qpos after sampling');
+  demo.playback = null;
+
+  // Standalone bridge stays silent.
+  sent.length = 0;
+  bridge.standalone = true;
+  bridge.emitRunComplete({ ok: true, mode: 'python' });
+  eq(sent.length, 0, 'emitRunComplete is a no-op in standalone mode');
+}
+
 console.log(`\n${failures} failure(s)`);
 process.exit(failures ? 1 : 0);
