@@ -1057,6 +1057,37 @@ console.log('\nguided lab target marker and run completion');
   const { demo, bridge } = newBridge();
   const readyMsg = sent.find((entry) => entry.msg.type === 'READY');
   check(readyMsg?.msg.payload?.capabilities?.includes('lab_target'), 'READY advertises lab_target capability');
+  check(readyMsg?.msg.payload?.capabilities?.includes('lab_ui'), 'READY advertises lab_ui capability');
+
+  const labIds = ['lab-panel', 'lab-goal', 'lab-feedback', 'lab-hint-text', 'lab-solution', 'lab-reset', 'lab-save', 'lab-next', 'lab-view-toggle'];
+  const labElements = new Map(labIds.map((id) => [id, {
+    hidden: true,
+    disabled: false,
+    dataset: {},
+    addEventListener(type, fn) { this[type] = fn; },
+    setAttribute(name, value) { this[name] = value; },
+  }]));
+  const originalGetElementById = document.getElementById;
+  const originalBody = document.body;
+  document.getElementById = (id) => labElements.get(id) || null;
+  document.body = { classList: { add() {}, toggle() { return true; } } };
+  bridge.projectId = 'lab:ur5e-target';
+  const uiId = deliver('SET_LAB_UI', {
+    projectId: bridge.projectId,
+    goal: 'Reach the target',
+    feedback: 'Ready',
+    hint: 'Change Y',
+    solution: 'run(0.6)',
+  });
+  eq(repliesTo(uiId)[0]?.type, 'LAB_UI_OK', 'lab UI acknowledges configuration');
+  eq(labElements.get('lab-goal').textContent, 'Reach the target', 'lab goal appears in editor');
+  labElements.get('lab-save').click();
+  eq(sent.at(-1)?.msg?.payload?.action, 'save', 'lab save emits parent action');
+  const wrongUiId = deliver('SET_LAB_UI', { projectId: 'lab:other', goal: 'Wrong lab' });
+  eq(repliesTo(wrongUiId)[0]?.type, 'ERROR', 'lab UI rejects mismatched project');
+  eq(labElements.get('lab-goal').textContent, 'Reach the target', 'mismatched project cannot change lab goal');
+  document.getElementById = originalGetElementById;
+  document.body = originalBody;
 
   const markerCalls = [];
   demo.setLabTarget = (spec) => { markerCalls.push(spec); };

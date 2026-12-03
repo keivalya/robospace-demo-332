@@ -154,6 +154,7 @@ export class ParentBridge {
     this.standalone = false;
     this.parentOrigin = null;
     this.projectId = null;
+    this.labUiActive = false;
     this.suppressCameraReset = false;
     this._dirtyTimer = null;
     this._handlers = new Map();
@@ -321,7 +322,7 @@ export class ParentBridge {
       this._fire(this._onConnectedCbs);
       this._send('READY', {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path'],
+        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path', 'lab_ui'],
       });
       return;
     }
@@ -350,13 +351,23 @@ export class ParentBridge {
         if (nonce && data.payload?.bridgeNonce !== nonce) return;
         this._send('READY', {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path'],
+          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path', 'lab_ui'],
         });
         break;
       }
       case 'PING':
         this._send('PONG', { uptimeMs: performance.now() }, data.id);
         break;
+      case 'SET_LAB_UI': {
+        const payload = data.payload || {};
+        if (!this.projectId?.startsWith('lab:') || payload.projectId !== this.projectId) {
+          this._send('ERROR', { code: 'INVALID_LAB_UI', message: 'Lab session mismatch' }, data.id);
+          break;
+        }
+        this._setLabUi(payload);
+        this._send('LAB_UI_OK', { projectId: this.projectId }, data.id);
+        break;
+      }
       case 'NEW_PROJECT':
         this.projectId = data.payload?.projectId || null;
         this._handleNewProject(data.payload || {})
@@ -476,6 +487,42 @@ export class ParentBridge {
   }
 
   // ─── outbound events ──────────────────────────────────────────────────
+
+  _setLabUi(payload) {
+    const panel = document.getElementById('lab-panel');
+    if (!panel) return;
+    if (!this.labUiActive) {
+      for (const action of ['reset', 'save', 'next']) {
+        document.getElementById(`lab-${action}`)?.addEventListener('click', () => {
+          this._send('LAB_UI_ACTION', { projectId: this.projectId, action });
+        });
+      }
+      document.getElementById('lab-view-toggle')?.addEventListener('click', (event) => {
+        const open = document.body.classList.toggle('lab-view-open');
+        event.currentTarget.setAttribute('aria-expanded', String(open));
+      });
+      const downloadCode = document.getElementById('save-python');
+      if (downloadCode) {
+        downloadCode.textContent = '↓ Download code';
+        downloadCode.title = 'Download script as .py';
+      }
+      this.labUiActive = true;
+    }
+    document.getElementById('lab-goal').textContent = payload.goal || '';
+    const feedback = document.getElementById('lab-feedback');
+    feedback.textContent = payload.feedback || '';
+    feedback.dataset.status = payload.status || 'idle';
+    document.getElementById('lab-hint-text').textContent = payload.hint || '';
+    document.getElementById('lab-solution').textContent = payload.solution || '';
+    document.getElementById('lab-reset').disabled = !!payload.busy;
+    document.getElementById('lab-save').disabled = !!payload.busy;
+    const next = document.getElementById('lab-next');
+    next.hidden = !payload.nextLabel;
+    if (payload.nextLabel) next.textContent = `Next: ${payload.nextLabel}`;
+    panel.hidden = false;
+    document.body.classList.add('lab-mode');
+    this.demo.onWindowResize?.();
+  }
 
   emitDirty(reason) {
     if (this.standalone || !this.parentOrigin) return;

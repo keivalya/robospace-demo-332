@@ -50,6 +50,68 @@ body {
     min-width: 0;
 }
 
+body.lab-mode #toolbar,
+body.lab-mode #reset-button,
+body.lab-mode #ide-import-btn,
+body.lab-mode #ide-menu-btn { display: none; }
+body.lab-mode #main-split { top: 0; }
+
+#lab-panel {
+    padding: 14px 18px 12px;
+    border-bottom: 1px solid #26262d;
+    background: #111116;
+    flex-shrink: 0;
+}
+
+#lab-panel[hidden], #lab-next[hidden] { display: none; }
+#lab-goal { font-size: 14px; line-height: 1.4; color: #f5f3ef; }
+#lab-feedback { margin-top: 5px; font-size: 12px; line-height: 1.4; color: #aaa6a0; }
+#lab-feedback[data-status='reached'] { color: #08d8c0; }
+#lab-feedback[data-status='error'] { color: #fca5a5; }
+
+.lab-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+}
+
+.lab-actions button, #lab-hint summary {
+    padding: 6px 10px;
+    border: 1px solid #36363c;
+    border-radius: 8px;
+    background: transparent;
+    color: #f5f3ef;
+    font: 500 12px var(--font-sans);
+    cursor: pointer;
+}
+.lab-actions button:hover, #lab-hint summary:hover { background: #26262d; }
+.lab-actions button:focus-visible, #lab-hint summary:focus-visible { outline: 2px solid #00b0ff; outline-offset: 2px; }
+.lab-actions button:disabled { opacity: .5; cursor: default; }
+#lab-hint { position: relative; }
+#lab-hint summary { list-style: none; }
+#lab-hint summary::-webkit-details-marker { display: none; }
+.lab-hint-content {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 0;
+    z-index: 1100;
+    width: min(340px, 80vw);
+    padding: 14px;
+    background: #1b1b20;
+    border: 1px solid #36363c;
+    border-radius: 10px;
+    box-shadow: 0 12px 30px #0008;
+    font-size: 13px;
+    line-height: 1.5;
+}
+#lab-solution { margin-top: 10px; overflow-x: auto; white-space: pre; font: 12px/1.5 var(--font-mono); }
+body.lab-mode #lab-view-toggle { display: block !important; }
+body.lab-mode #viewport-overlays .overlay-button { font-size: 12px; padding: 6px 9px; }
+body.lab-mode:not(.lab-view-open) #camera-toggle-button,
+body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
+
 .toolbar-section {
     display: flex;
     align-items: center;
@@ -1252,6 +1314,7 @@ kbd {
         top: 52px;
         flex-direction: column;
     }
+    body.lab-mode #main-split { top: 0; }
 
     #appbody {
         flex: 0 0 50% !important;
