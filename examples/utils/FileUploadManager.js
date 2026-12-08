@@ -411,9 +411,24 @@ export class FileUploadManager {
       const sceneInfo = this.uploadedFiles.get(sceneName);
       if (!sceneInfo) throw new Error('Select a robot file first');
 
+      const dir = `custom_scenes/${sceneName}`;
+      const entry = sceneInfo.xmlPath.split('/').pop();
+      const label = sceneInfo.robotName || sceneName;
+
+      // With a room active, the upload goes into the room. That compiles it there,
+      // and a robot that fails leaves the room as it was.
+      const environments = this.parentContext.environments;
+      if (environments?.active) {
+        await environments.apply(environments.active.envId, { kind: 'upload', dir, entry, label });
+        this.markUpload(dir, entry, label);
+        this.parentContext.parentBridge?.emitDirty('assets');
+        return;
+      }
+
       // Compile first. A rejected scene must not replace the selected scene or
       // params.scene while the previous, valid robot is still rendering.
       await this.parentContext.reloadScene(sceneInfo.xmlPath);
+      this.markUpload(dir, entry, label);
 
       if (this.parentContext.parentBridge?._ensureSceneOption) {
         this.parentContext.parentBridge._ensureSceneOption(sceneInfo.robotName || sceneName, sceneInfo.xmlPath);
@@ -434,6 +449,23 @@ export class FileUploadManager {
       this.parentContext.parentBridge?.emitDirty('assets');
     }
   
+    /**
+     * Marks an accepted upload's directory, so the Environment dropdown knows the
+     * robot in it can be placed in a room: agent and Python scenes also live under
+     * custom_scenes/, with a world of their own. Saved with the project like every
+     * other file there. Advisory, so a failed write only leaves the dropdown
+     * disabled for this robot; it never fails an upload that compiled.
+     */
+    markUpload(dir, entry, label) {
+      try {
+        this.mujoco.FS.writeFile(`/working/${dir}/robospace_upload.json`,
+          JSON.stringify({ schema: 1, entry, label }));
+      } catch (_) {
+        return;
+      }
+      this.parentContext.environments?.refresh?.();
+    }
+
     createDirectory(path) {
       if (!this.mujoco.FS.analyzePath(path).exists) {
         this.mujoco.FS.mkdir(path);

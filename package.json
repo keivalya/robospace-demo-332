@@ -23,7 +23,12 @@
     "test:metaworld:pack": "node --import ./test/register.mjs test/metaworld-pack.test.mjs",
     "test:blocks": "node --import ./test/register.mjs test/blocks-vla.test.mjs",
     "check:textures": "node --import ./test/register.mjs tools/check-texture-support.mjs",
-    "test:scene": "node --import ./test/register.mjs tools/check-scene.mjs test/fixtures/kitchen_stretch.xml",
+    "test:scene": "node test/check-scene.test.mjs",
+    "test:env": "node --import ./test/register.mjs test/environment-compose.test.mjs",
+    "test:env:gate": "node --import ./test/register.mjs test/environment-gate.test.mjs",
+    "test:env:snapshot": "node --import ./test/register.mjs test/environment-snapshot.test.mjs",
+    "test:env:sweep": "node --import ./test/register.mjs tools/env-sweep.mjs",
+    "test:physics": "node --import ./test/register.mjs test/physics-parity.test.mjs",
     "test:sensors": "node --import ./test/register.mjs test/sensors-cameras.test.mjs",
     "test:framing": "node --import ./test/register.mjs test/camera-framing.test.mjs",
     "test:fetch": "node --import ./test/register.mjs test/fetch-retry.test.mjs",
@@ -32,7 +37,9 @@
     "test:editor-upload": "node --test test/editor-upload.test.mjs",
     "test:block-program": "node --test test/block-program.test.mjs",
     "test:camera": "node test/camera-capture.test.mjs",
-    "test:tasks": "node test/macro-teacher.test.mjs"
+    "test:tasks": "node test/macro-teacher.test.mjs",
+    "test:picker": "node test/tile-picker.test.mjs",
+    "thumbnails": "node tools/thumbnails/build.mjs"
   },
   "repository": {
     "type": "git",

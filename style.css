@@ -147,28 +147,12 @@ body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
     border-color: #3a3a44;
 }
 
-.toolbar-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: #1f1f25;
-    color: #e5e5e5;
-    border: 1px solid #2e2e36;
-    padding: 8px 12px;
-    border-radius: 8px;
-    font-size: 13px;
-    font-family: inherit;
-    cursor: pointer;
-    transition: background 0.15s, border-color 0.15s;
-}
+#environment-selector { min-width: 150px; }
 
-.toolbar-btn:hover {
-    background: #26262d;
-    border-color: #3a3a44;
+.toolbar-select:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
 }
-
-.toolbar-btn-icon { font-size: 14px; line-height: 1; }
-.toolbar-btn-label { letter-spacing: 0.2px; }
 
 .toolbar-section-program {
     position: relative;
@@ -1288,9 +1272,322 @@ kbd {
     }
 }
 
+/* ── Tile pickers: Robot grid, Environment cards ─────────────────────────────
+   examples/utils/tilePicker.js. The native <select>s stay in the DOM as the
+   source of truth, hidden by .picker-native; the pickers are a view on top.
+   Tile metrics (--tp-tile-w/h, --tp-well-h, --tp-gap, --tp-pad, --tp-cols,
+   --tp-rows) are set from JS, which also needs them to fit the viewport. */
+
+.picker-native {
+    position: absolute !important;
+    width: 1px !important;
+    min-width: 0 !important;
+    height: 1px !important;
+    margin: -1px !important;
+    padding: 0 !important;
+    border: 0 !important;
+    overflow: hidden !important;
+    clip: rect(0 0 0 0) !important;
+    clip-path: inset(50%) !important;
+    white-space: nowrap !important;
+}
+
+.tp {
+    position: relative;
+    display: inline-flex;
+    min-width: 0;
+}
+
+.tp-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    height: 36px;
+    min-width: 0;
+    max-width: 260px;
+    padding: 0 11px 0 3px;
+    background: #1f1f25;
+    color: #e5e5e5;
+    border: 1px solid #2e2e36;
+    border-radius: 9px;
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: border-color 140ms ease-out, background-color 140ms ease-out;
+}
+.tp-trigger:hover { border-color: #3a3a44; background: #23232a; }
+.tp-trigger:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; }
+.tp.is-open .tp-trigger { border-color: rgba(59, 130, 246, 0.55); background: #23232a; }
+.tp.is-disabled .tp-trigger { opacity: 0.5; cursor: not-allowed; }
+.tp.is-disabled .tp-trigger:hover { border-color: #2e2e36; background: #1f1f25; }
+.tp.is-busy .tp-trigger { opacity: 1; cursor: progress; }
+
+.tp-trigger-thumb {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 28px;
+    border-radius: 6px;
+    overflow: hidden;
+    color: #6b6b76;
+    background: radial-gradient(ellipse 70% 60% at 50% 62%, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.015) 75%);
+}
+.tp-trigger-thumb img { width: 100%; height: 100%; object-fit: contain; }
+.tp-trigger-thumb svg { width: 20px; height: 20px; }
+
+.tp-trigger-text {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+}
+.tp-trigger-label { font-weight: 500; overflow: hidden; text-overflow: ellipsis; }
+.tp-trigger-sub { color: #7a7a85; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.tp-trigger-sub[hidden] { display: none; }
+
+.tp-caret {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 12px;
+    height: 12px;
+    margin-left: 1px;
+    color: #99999f;
+}
+.tp-caret svg { transition: transform 140ms ease-out; }
+.tp.is-open .tp-caret svg { transform: rotate(180deg); }
+.tp-spinner {
+    display: none;
+    width: 12px;
+    height: 12px;
+    border: 1.5px solid rgba(255, 255, 255, 0.18);
+    border-top-color: #e5e5e5;
+    border-radius: 50%;
+    animation: tp-spin 0.8s linear infinite;
+}
+.tp.is-busy .tp-spinner { display: block; }
+.tp.is-busy .tp-caret svg { display: none; }
+@keyframes tp-spin { to { transform: rotate(360deg); } }
+
+.tp-panel {
+    position: fixed;
+    z-index: 1200;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: var(--tp-pad, 12px);
+    background: #1c1c22;
+    border: 1px solid #2e2e36;
+    border-radius: 12px;
+    box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 2px 6px rgba(0, 0, 0, 0.35);
+    color: #e5e5e5;
+    animation: tp-in 140ms ease-out;
+}
+.tp-panel[hidden] { display: none; }
+@keyframes tp-in { from { opacity: 0; transform: translateY(-4px); } }
+
+.tp-search-wrap { position: relative; }
+.tp-search-wrap > svg {
+    position: absolute;
+    left: 11px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #6b6b76;
+    pointer-events: none;
+}
+.tp-search {
+    width: 100%;
+    height: 34px;
+    padding: 0 12px 0 32px;
+    background: #15151a;
+    color: #e5e5e5;
+    border: 1px solid #2e2e36;
+    border-radius: 8px;
+    font: inherit;
+    font-size: 13px;
+    transition: border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+.tp-search::placeholder { color: #6b6b76; }
+.tp-search:focus { outline: none; border-color: rgba(59, 130, 246, 0.6); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.14); }
+
+/* contain: the chips never widen the panel past the grid; they wrap instead. */
+.tp-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    contain: inline-size;
+    transition: opacity 140ms ease-out;
+}
+.tp-chips.is-muted { opacity: 0.45; }
+.tp-chip {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 26px;
+    padding: 0 8px;
+    background: transparent;
+    color: #a1a1aa;
+    border: 1px solid #2e2e36;
+    border-radius: 13px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    transition: color 140ms ease-out, border-color 140ms ease-out, background-color 140ms ease-out;
+}
+.tp-chip:hover { color: #e5e5e5; border-color: #3a3a44; }
+.tp-chip:focus-visible { outline: 2px solid #3b82f6; outline-offset: 1px; }
+.tp-chip[aria-pressed="true"] { color: #e5e5e5; background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.45); }
+.tp-chip-count { color: #6b6b76; font-size: 11px; font-variant-numeric: tabular-nums; }
+.tp-chip[aria-pressed="true"] .tp-chip-count { color: #93b4f0; }
+
+/* The scroller's 4px padding, cancelled by its margin, keeps the selected ring and the
+   hover lift from being clipped without shifting the grid. */
+.tp-scroll {
+    position: relative;
+    margin: -4px;
+    padding: 4px;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scroll-padding: 4px;
+    scrollbar-width: thin;
+    scrollbar-color: #3a3a44 transparent;
+    scrollbar-gutter: stable;
+}
+.tp[data-layout="grid"] .tp-scroll {
+    height: calc(var(--tp-rows, 3) * var(--tp-tile-h) + (var(--tp-rows, 3) - 1) * var(--tp-gap) + 8px);
+    scroll-snap-type: y proximity;
+}
+.tp-scroll.has-more {
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+    mask-image: linear-gradient(to bottom, #000 calc(100% - 28px), transparent);
+}
+
+.tp-grid {
+    display: grid;
+    grid-template-columns: repeat(var(--tp-cols, 6), var(--tp-tile-w));
+    gap: var(--tp-gap);
+}
+.tp[data-layout="grid"] .tp-grid { grid-auto-rows: var(--tp-tile-h); }
+.tp-panel.is-sheet .tp-grid { grid-template-columns: repeat(var(--tp-cols, 3), minmax(0, 1fr)); }
+
+.tp-empty {
+    margin: 2px 2px 10px;
+    color: #7a7a85;
+    font-size: 12.5px;
+}
+.tp-empty[hidden] { display: none; }
+
+.tp-tile {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding-bottom: 6px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    outline: none;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    scroll-snap-align: start;
+    transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out;
+}
+.tp-tile[hidden] { display: none; }
+
+.tp-well {
+    display: grid;
+    place-items: center;
+    height: var(--tp-well-h);
+    border-radius: 9px;
+    overflow: hidden;
+    color: #5d5d68;
+    background: radial-gradient(ellipse 70% 60% at 50% 62%, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.012) 72%, transparent);
+}
+.tp-well img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    transition: transform 140ms ease-out, filter 140ms ease-out;
+}
+.tp-well.has-glyph svg { width: 38px; height: 38px; }
+/* "Robot only": the robot on a faint floor. */
+.tp-well--floor {
+    background:
+        radial-gradient(ellipse 42% 13% at 50% 86%, rgba(255, 255, 255, 0.10), transparent 72%),
+        radial-gradient(ellipse 70% 60% at 50% 62%, rgba(255, 255, 255, 0.045), transparent 75%);
+}
+
+.tp-name,
+.tp-sub {
+    padding: 0 4px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    text-align: center;
+}
+.tp-name { margin-top: 6px; font-size: 12px; line-height: 15px; color: #e5e5e5; }
+.tp-sub { font-size: 10.5px; line-height: 13px; color: #7a7a85; }
+
+@media (hover: hover) {
+    .tp-tile:hover { background: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.10); }
+    .tp-tile:hover .tp-well img { transform: translateY(-2px) scale(1.03); filter: brightness(1.06); }
+}
+.tp-tile:focus-visible { background: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.22); }
+.tp-tile.is-selected,
+.tp-tile.is-selected:hover {
+    background: rgba(59, 130, 246, 0.07);
+    border-color: transparent;
+    box-shadow: inset 0 0 0 1.5px #3b82f6;
+}
+.tp-tile.is-selected:focus-visible { box-shadow: inset 0 0 0 1.5px #3b82f6, 0 0 0 2px rgba(59, 130, 246, 0.25); }
+
+.tp-tile.is-unavailable { cursor: not-allowed; }
+.tp-tile.is-unavailable .tp-well img,
+.tp-tile.is-unavailable:hover .tp-well img { opacity: 0.4; filter: grayscale(1); transform: none; }
+.tp-tile.is-unavailable .tp-name { color: #7a7a85; }
+
+.tp-tile--action .tp-well {
+    background: none;
+    border: 1px dashed #3a3a44;
+    color: #8b8b96;
+    transition: border-color 140ms ease-out, color 140ms ease-out;
+}
+.tp-tile--action .tp-well svg { width: 26px; height: 26px; }
+.tp-tile--action:hover .tp-well,
+.tp-tile--action:focus-visible .tp-well { border-color: rgba(59, 130, 246, 0.6); color: #cfd8ea; }
+
+/* Environment: wide room cards with a short description. */
+.tp[data-layout="cards"] .tp-tile { padding-bottom: 10px; }
+.tp[data-layout="cards"] .tp-name,
+.tp[data-layout="cards"] .tp-sub { padding: 0 8px; text-align: left; }
+.tp[data-layout="cards"] .tp-name { margin-top: 8px; font-size: 13px; line-height: 17px; }
+.tp[data-layout="cards"] .tp-sub {
+    margin-top: 2px;
+    font-size: 11.5px;
+    line-height: 15px;
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 4;
+    -webkit-box-orient: vertical;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tp-panel { animation: none; }
+    .tp-caret svg,
+    .tp-well img { transition: none; }
+    .tp-tile:hover .tp-well img { transform: none; }
+    .tp-spinner { animation-duration: 2.4s; }
+}
+
 /* ── Responsive: tablet (≤900px) ─────────────────────────── */
 @media (max-width: 900px) {
     .toolbar-select { min-width: 160px; }
+    .tp-trigger { max-width: 200px; }
+    .tp-trigger-sub { display: none; }
     .sim-status-label { font-size: 12px; }
     #appbody { flex: 0 0 55%; }
 }
@@ -1305,8 +1602,8 @@ kbd {
 
     .toolbar-section-scene .toolbar-label { display: none; }
     .toolbar-select { min-width: 0; max-width: 40vw; flex: 1; }
-    .toolbar-btn { padding: 8px 10px; }
-    .toolbar-btn-label { display: none; }
+    #environment-selector { min-width: 0; max-width: 28vw; }
+    .toolbar-section-scene .tp-trigger { max-width: 34vw; }
     .sim-status { padding: 4px 8px; font-size: 12px; }
     .sim-status-label { font-size: 12px; }
 
@@ -1353,6 +1650,8 @@ kbd {
 /* ── Touch / coarse-pointer tap targets ──────────────────── */
 @media (pointer: coarse) {
     .toolbar-select { min-height: 44px; padding: 10px 28px 10px 12px; font-size: 14px; }
+    .tp-trigger { height: 44px; font-size: 14px; }
+    .tp-chip { height: 32px; padding: 0 12px; }
     .sim-control { width: 48px; height: 48px; }
     .overlay-button { min-height: 44px; padding: 10px 14px; font-size: 13px; }
     .ide-icon-btn { width: 40px; height: 40px; font-size: 18px; }

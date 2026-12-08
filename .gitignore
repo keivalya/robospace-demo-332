@@ -81,3 +81,5 @@ jspm_packages/
 #!node_modules/three/examples/jsm/utils/*
 #!node_modules/three/examples/jsm/loaders/
 #!node_modules/three/examples/jsm/loaders/*
+# Native MuJoCo venv for tools/physics
+tools/physics/.venv/

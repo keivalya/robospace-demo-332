@@ -112,19 +112,58 @@ try {
   console.log(`  settled in ${applied.settled.steps} steps (${applied.settled.seconds.toFixed(2)}s)`
     + `${applied.settled.atRest ? ', at rest' : ', STILL MOVING when the budget ran out'}`);
 
-  // Stability: nothing should be exploding, sinking or vibrating after settling.
-  const q0 = Array.from(demo.simulation.qpos);
-  for (let i = 0; i < 1500; i++) demo.simulation.step();
-  const qv = Array.from(demo.simulation.qvel);
-  const q1 = Array.from(demo.simulation.qpos);
-  const peak = Math.max(...qv.map(Math.abs));
-  const drift = Math.max(...q1.map((v, i) => Math.abs(v - q0[i])));
-  const finite = q1.every(Number.isFinite);
-  console.log('\n── run 3s ──');
-  console.log(`  finite: ${finite}   peak |qvel|: ${peak.toExponential(1)}   max drift: ${drift.toFixed(4)}`);
-  if (!finite) { console.log('  UNSTABLE: state went non-finite.'); process.exit(1); }
-  if (peak > 1.0) console.log('  warning: still moving noticeably — something may be falling or vibrating.');
-  else console.log('  scene is stable.');
+  // Stability over a fixed span of SIMULATED time (not a step count: 1500 steps is
+  // 3 s only at a 2 ms timestep). Fails, not warns, on what a user would see as broken:
+  //   - non-finite state, or MuJoCo resetting the simulation itself (time jumps back:
+  //     its auto-reset on a numerical blow-up, which leaves a plausible-looking state
+  //     and hid rainbow_robotics_rby1 exploding every 10 ms in every room);
+  //   - anything still moving: peak |qvel| over the WHOLE window, not the last step;
+  //   - a free body drifting > 5 mm or turning > 1 degree (quaternion angle, not a
+  //     difference of components, which is meaningless for rotation).
+  const RUN_SECONDS = 3;
+  const LIMITS = { peakQvel: 0.05, freeDrift: 5e-3, freeTurnDeg: 1 };
+  const m = demo.model;
+  const sim = demo.simulation;
+  const dt = m.getOptions().timestep;
+  const free = [];
+  for (let j = 0; j < m.njnt; j++) if (m.jnt_type[j] === 0) free.push({ j, adr: m.jnt_qposadr[j] });
+  const q0 = Array.from(sim.qpos);
+  let peak = 0;
+  let peakAt = 0;
+  let reset = null;
+  let lastTime = sim.time;
+  const n = Math.round(RUN_SECONDS / dt);
+  for (let i = 0; i < n; i++) {
+    sim.step();
+    if (sim.time < lastTime) { reset = { step: i, at: lastTime }; break; }
+    lastTime = sim.time;
+    const qv = sim.qvel;
+    for (let k = 0; k < qv.length; k++) { const a = Math.abs(qv[k]); if (a > peak) { peak = a; peakAt = i; } }
+  }
+  const q1 = Array.from(sim.qpos);
+  const finite = q1.every(Number.isFinite) && Array.from(sim.qvel).every(Number.isFinite);
+  let worstDrift = 0;
+  let worstTurn = 0;
+  for (const { adr } of free) {
+    worstDrift = Math.max(worstDrift, Math.hypot(q1[adr] - q0[adr], q1[adr + 1] - q0[adr + 1], q1[adr + 2] - q0[adr + 2]));
+    const dot = Math.abs(q0[adr + 3] * q1[adr + 3] + q0[adr + 4] * q1[adr + 4] + q0[adr + 5] * q1[adr + 5] + q0[adr + 6] * q1[adr + 6]);
+    worstTurn = Math.max(worstTurn, (2 * Math.acos(Math.min(1, dot)) * 180) / Math.PI);
+  }
+  console.log(`\n── run ${RUN_SECONDS} s of simulated time (${n} steps of ${dt} s) ──`);
+  console.log(`  finite: ${finite}   peak |qvel| over the window: ${peak.toExponential(1)} (at ${(peakAt * dt).toFixed(2)} s)`);
+  console.log(`  free bodies: ${free.length}, worst drift ${(worstDrift * 1000).toFixed(2)} mm, worst turn ${worstTurn.toFixed(2)} deg`);
+  const problems = [];
+  if (reset) problems.push(`MuJoCo reset the simulation at t=${reset.at.toFixed(3)} s (its response to a numerical blow-up)`);
+  if (!finite) problems.push('state went non-finite');
+  if (!reset && finite && peak > LIMITS.peakQvel) problems.push(`still moving: peak |qvel| ${peak.toExponential(1)} > ${LIMITS.peakQvel}`);
+  if (!reset && finite && worstDrift > LIMITS.freeDrift) problems.push(`a free body drifted ${(worstDrift * 1000).toFixed(1)} mm > ${LIMITS.freeDrift * 1000} mm`);
+  if (!reset && finite && worstTurn > LIMITS.freeTurnDeg) problems.push(`a free body turned ${worstTurn.toFixed(2)} deg > ${LIMITS.freeTurnDeg} deg`);
+  if (!applied.settled.atRest) problems.push('it never came to rest while settling');
+  if (problems.length) {
+    console.log(`  UNSTABLE: ${problems.join('; ')}.`);
+    process.exit(1);
+  }
+  console.log('  scene is stable.');
   process.exit(0);
 } catch (err) {
   console.log('\n── compile ── FAILED');

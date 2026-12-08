@@ -1,0 +1,127 @@
+<!--
+  RoboSpace environment: living room (v1).
+
+  Room coordinates: origin at the centre of the floor, +x east, +y toward the back
+  wall, z up, metres. Cutaway: walls on the back and both sides, open to the south.
+
+  Same authoring rules as kitchen.xml (no compiler/option/default, quat-only
+  rotations, rs_env_ names, procedural textures, primitives). Placement slots live in
+  environments.js. XML forbids a double hyphen inside a comment.
+-->
+<mujoco model="RoboSpace living room">
+  <asset>
+    <!-- Long narrow checker tiles read as floorboards: 0.25 m x 1.0 m. -->
+    <texture name="rs_env_living_boards" type="2d" builtin="checker" mark="edge"
+      rgb1="0.60 0.43 0.29" rgb2="0.56 0.40 0.27" markrgb="0.42 0.30 0.20" width="256" height="256"/>
+    <material name="rs_env_living_floor" texture="rs_env_living_boards" texrepeat="24 5" reflectance="0.04"/>
+    <material name="rs_env_living_wall" rgba="0.89 0.86 0.80 1"/>
+    <material name="rs_env_living_accent" rgba="0.55 0.62 0.58 1"/>
+    <material name="rs_env_living_rug" rgba="0.70 0.34 0.26 1"/>
+    <material name="rs_env_living_rug_border" rgba="0.92 0.86 0.72 1"/>
+    <material name="rs_env_living_sofa" rgba="0.30 0.38 0.50 1"/>
+    <material name="rs_env_living_cushion" rgba="0.86 0.66 0.30 1"/>
+    <material name="rs_env_living_walnut" rgba="0.42 0.29 0.19 1"/>
+    <material name="rs_env_living_birch" rgba="0.80 0.68 0.52 1"/>
+    <material name="rs_env_living_black" rgba="0.08 0.08 0.09 1"/>
+    <material name="rs_env_living_screen" rgba="0.05 0.07 0.10 1" specular="0.8" shininess="0.8"/>
+    <material name="rs_env_living_pot" rgba="0.82 0.78 0.72 1"/>
+    <material name="rs_env_living_leaf" rgba="0.27 0.48 0.28 1"/>
+    <material name="rs_env_living_shade" rgba="0.96 0.93 0.84 1"/>
+    <material name="rs_env_living_book_a" rgba="0.62 0.20 0.18 1"/>
+    <material name="rs_env_living_book_b" rgba="0.18 0.32 0.52 1"/>
+    <material name="rs_env_living_book_c" rgba="0.86 0.78 0.56 1"/>
+    <material name="rs_env_living_frame" rgba="0.20 0.18 0.16 1"/>
+    <material name="rs_env_living_print" rgba="0.76 0.55 0.40 1"/>
+    <material name="rs_env_living_ball" rgba="0.92 0.30 0.22 1"/>
+  </asset>
+
+  <worldbody>
+    <light name="rs_env_living_key" pos="1.0 -1.6 3.3" dir="-0.2 0.35 -1" directional="true"
+      diffuse="0.72 0.70 0.64" castshadow="true"/>
+    <light name="rs_env_living_fill" pos="-2.0 0.6 2.5" dir="0.4 0 -1" diffuse="0.28 0.26 0.24"
+      castshadow="false"/>
+
+    <geom name="rs_env_floor" type="plane" size="3.0 2.5 0.05" material="rs_env_living_floor"/>
+
+    <!-- Room shell: 6.0 m x 5.0 m, 2.7 m high. -->
+    <geom name="rs_env_wall_back" type="box" size="3.1 0.05 1.35" pos="0 2.55 1.35" material="rs_env_living_wall"/>
+    <geom name="rs_env_wall_left" type="box" size="0.05 2.55 1.35" pos="-3.05 0 1.35" material="rs_env_living_wall"/>
+    <geom name="rs_env_wall_right" type="box" size="0.05 2.55 1.35" pos="3.05 0 1.35" material="rs_env_living_accent"/>
+    <geom name="rs_env_art_frame" type="box" size="0.55 0.012 0.36" pos="0 2.488 1.55" material="rs_env_living_frame" contype="0" conaffinity="0"/>
+    <geom name="rs_env_art_print" type="box" size="0.50 0.004 0.31" pos="0 2.474 1.55" material="rs_env_living_print" contype="0" conaffinity="0"/>
+
+    <!-- Rug: visual only, so it never lifts anything off the floor. -->
+    <geom name="rs_env_rug_border" type="box" size="1.65 1.15 0.002" pos="0 0.15 0.002" material="rs_env_living_rug_border" contype="0" conaffinity="0"/>
+    <geom name="rs_env_rug" type="box" size="1.55 1.05 0.003" pos="0 0.15 0.003" material="rs_env_living_rug" contype="0" conaffinity="0"/>
+
+    <!-- Sofa against the back wall: x -1.1..1.1, y 1.61..2.45, seat at z=0.52. -->
+    <geom name="rs_env_sofa_base" type="box" size="1.10 0.42 0.20" pos="0 2.03 0.20" material="rs_env_living_sofa"/>
+    <geom name="rs_env_sofa_seat" type="box" size="0.90 0.36 0.06" pos="0 1.99 0.46" material="rs_env_living_sofa"/>
+    <geom name="rs_env_sofa_back" type="box" size="1.10 0.10 0.25" pos="0 2.35 0.65" material="rs_env_living_sofa"/>
+    <geom name="rs_env_sofa_arm_left" type="box" size="0.10 0.42 0.15" pos="-1.00 2.03 0.55" material="rs_env_living_sofa"/>
+    <geom name="rs_env_sofa_arm_right" type="box" size="0.10 0.42 0.15" pos="1.00 2.03 0.55" material="rs_env_living_sofa"/>
+
+    <!-- Coffee table: x -0.6..0.6, y 0.35..0.95, top z=0.45. -->
+    <geom name="rs_env_coffee_top" type="box" size="0.60 0.30 0.025" pos="0 0.65 0.425" material="rs_env_living_walnut"/>
+    <geom name="rs_env_coffee_leg_1" type="box" size="0.025 0.025 0.20" pos="-0.55 0.40 0.20" material="rs_env_living_walnut"/>
+    <geom name="rs_env_coffee_leg_2" type="box" size="0.025 0.025 0.20" pos="0.55 0.40 0.20" material="rs_env_living_walnut"/>
+    <geom name="rs_env_coffee_leg_3" type="box" size="0.025 0.025 0.20" pos="-0.55 0.90 0.20" material="rs_env_living_walnut"/>
+    <geom name="rs_env_coffee_leg_4" type="box" size="0.025 0.025 0.20" pos="0.55 0.90 0.20" material="rs_env_living_walnut"/>
+
+    <!-- Desk along the east wall: x 2.1..2.9, y -0.7..0.9, top z=0.75. -->
+    <geom name="rs_env_desk_top" type="box" size="0.40 0.80 0.02" pos="2.50 0.10 0.73" material="rs_env_living_birch"/>
+    <geom name="rs_env_desk_side_south" type="box" size="0.38 0.02 0.355" pos="2.50 -0.68 0.355" material="rs_env_living_birch"/>
+    <geom name="rs_env_desk_side_north" type="box" size="0.38 0.02 0.355" pos="2.50 0.88 0.355" material="rs_env_living_birch"/>
+    <geom name="rs_env_desk_back" type="box" size="0.02 0.78 0.20" pos="2.86 0.10 0.50" material="rs_env_living_birch"/>
+    <geom name="rs_env_desk_lamp_base" type="cylinder" size="0.07 0.01" pos="2.75 0.78 0.76" material="rs_env_living_black"/>
+    <geom name="rs_env_desk_lamp_pole" type="capsule" fromto="2.75 0.78 0.77 2.75 0.78 1.12" size="0.008" material="rs_env_living_black"/>
+    <geom name="rs_env_desk_lamp_shade" type="cylinder" size="0.09 0.06" pos="2.75 0.78 1.16" material="rs_env_living_shade" contype="0" conaffinity="0"/>
+
+    <!-- Media console and screen on the west wall. -->
+    <geom name="rs_env_console" type="box" size="0.22 1.00 0.25" pos="-2.78 0 0.25" material="rs_env_living_walnut"/>
+    <geom name="rs_env_screen" type="box" size="0.03 0.70 0.40" pos="-2.95 0 1.12" material="rs_env_living_screen"/>
+
+    <!-- Armchair facing the room, front left. -->
+    <geom name="rs_env_chair_base" type="box" size="0.40 0.40 0.20" pos="-1.90 -0.90 0.20" material="rs_env_living_accent"/>
+    <geom name="rs_env_chair_back" type="box" size="0.08 0.40 0.25" pos="-2.22 -0.90 0.65" material="rs_env_living_accent"/>
+    <geom name="rs_env_chair_arm_south" type="box" size="0.40 0.07 0.12" pos="-1.90 -1.23 0.52" material="rs_env_living_accent"/>
+    <geom name="rs_env_chair_arm_north" type="box" size="0.40 0.07 0.12" pos="-1.90 -0.57 0.52" material="rs_env_living_accent"/>
+
+    <!-- Bookshelf, back wall right: x 1.5..2.6, y 2.16..2.48, 1.9 m tall. -->
+    <geom name="rs_env_shelf_side_west" type="box" size="0.02 0.16 0.95" pos="1.52 2.32 0.95" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_side_east" type="box" size="0.02 0.16 0.95" pos="2.58 2.32 0.95" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_board_0" type="box" size="0.55 0.16 0.015" pos="2.05 2.32 0.05" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_board_1" type="box" size="0.55 0.16 0.015" pos="2.05 2.32 0.52" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_board_2" type="box" size="0.55 0.16 0.015" pos="2.05 2.32 0.99" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_board_3" type="box" size="0.55 0.16 0.015" pos="2.05 2.32 1.46" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_board_4" type="box" size="0.55 0.16 0.015" pos="2.05 2.32 1.885" material="rs_env_living_birch"/>
+    <geom name="rs_env_shelf_books_1" type="box" size="0.30 0.11 0.13" pos="1.88 2.34 0.195" material="rs_env_living_book_a"/>
+    <geom name="rs_env_shelf_books_2" type="box" size="0.20 0.11 0.11" pos="2.28 2.34 0.645" material="rs_env_living_book_b"/>
+    <geom name="rs_env_shelf_books_3" type="box" size="0.25 0.11 0.12" pos="1.85 2.34 1.125" material="rs_env_living_book_c"/>
+    <geom name="rs_env_shelf_books_4" type="box" size="0.18 0.11 0.10" pos="2.30 2.34 1.575" material="rs_env_living_book_a"/>
+
+    <!-- Plant and floor lamp. -->
+    <geom name="rs_env_plant_pot" type="cylinder" size="0.18 0.20" pos="-2.55 2.05 0.20" material="rs_env_living_pot"/>
+    <geom name="rs_env_plant_leaves" type="sphere" size="0.36" pos="-2.55 2.05 0.80" material="rs_env_living_leaf" contype="0" conaffinity="0"/>
+    <geom name="rs_env_lamp_base" type="cylinder" size="0.14 0.012" pos="1.32 2.18 0.012" material="rs_env_living_black"/>
+    <geom name="rs_env_lamp_pole" type="capsule" fromto="1.32 2.18 0.02 1.32 2.18 1.45" size="0.012" material="rs_env_living_black"/>
+    <geom name="rs_env_lamp_shade" type="cylinder" size="0.20 0.15" pos="1.32 2.18 1.55" material="rs_env_living_shade" contype="0" conaffinity="0"/>
+
+    <!-- Loose things. Cushions rest on the seat (z=0.52), the ball on the floor. -->
+    <body name="rs_env_cushion_left" pos="-0.55 1.95 0.575">
+      <freejoint name="rs_env_cushion_left"/>
+      <inertial pos="0 0 0" mass="0.35" diaginertia="0.00501958 0.00501958 0.00933333"/>
+      <geom type="box" size="0.20 0.20 0.055" mass="0.35" material="rs_env_living_cushion"/>
+    </body>
+    <body name="rs_env_cushion_right" pos="0.55 1.95 0.575">
+      <freejoint name="rs_env_cushion_right"/>
+      <inertial pos="0 0 0" mass="0.35" diaginertia="0.00501958 0.00501958 0.00933333"/>
+      <geom type="box" size="0.20 0.20 0.055" mass="0.35" material="rs_env_living_cushion"/>
+    </body>
+    <body name="rs_env_ball" pos="-1.05 -0.75 0.11">
+      <freejoint name="rs_env_ball"/>
+      <inertial pos="0 0 0" mass="0.42" diaginertia="0.0020328 0.0020328 0.0020328"/>
+      <geom type="sphere" size="0.11" mass="0.42" material="rs_env_living_ball"/>
+    </body>
+  </worldbody>
+</mujoco>

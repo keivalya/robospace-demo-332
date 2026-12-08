@@ -886,6 +886,52 @@ console.log('\nsnapshot v2 — apply');
 }
 
 {
+  // A Menagerie robot lives in its maker folder, which is not its pack id for the
+  // curated packs. Restoring used to derive the folder from the pack id: Panda's
+  // files went to /working/franka_panda and the compile read franka_emika_panda/.
+  const { bridge, demo } = newBridge();
+  let seen = null;
+  bridge._agentModulesPromise = Promise.resolve({
+    sceneWriter: realSceneWriter,
+    robotPacks: {
+      MENAGERIE_COMMIT: 'abc123',
+      ROBOT_MANIFESTS: { franka_panda: {} },
+      packCommit: () => 'abc123',
+      ensureRobotPack: async (mujoco, packId, sceneDir, opts) => {
+        seen = { packId, sceneDir, includeScene: !!opts?.includeScene };
+        mujoco.FS.writeFile(`/working/${sceneDir}/scene.xml`, SCENE_XML);
+        return { entry: 'panda.xml', scene: 'scene.xml', paths: ['panda.xml', 'scene.xml'], patched: [], homePose: null };
+      },
+    },
+  });
+  await bridge.applySnapshot({
+    schemaVersion: 3, sceneName: 'franka_emika_panda', entryXmlPath: 'franka_emika_panda/scene.xml',
+    robotPack: { id: 'franka_panda', commit: 'abc123' }, files: [], script: '', sim: null,
+  });
+  eq(seen, { packId: 'franka_panda', sceneDir: 'franka_emika_panda', includeScene: true },
+    'a Menagerie scene restores its pack into the maker folder, with Menagerie\'s own scene');
+  eq(demo.params.scene, 'franka_emika_panda/scene.xml', 'and loads the scene it saved');
+  eq(bridge.serializeSnapshot().robotPack, { id: 'franka_panda', commit: 'abc123' },
+    'saving it again references the same pack');
+
+  // main.js reloads an already-written robot without coming through the bridge, so
+  // robotPack can name the previous robot. The snapshot must follow the folder.
+  bridge.robotPack = { id: 'stretch_3', commit: 'def456', sceneDir: 'hello_robot_stretch_3', paths: [] };
+  demo.params.scene = 'franka_emika_panda/scene.xml';
+  eq(bridge.serializeSnapshot().robotPack, { id: 'franka_panda', commit: 'abc123' },
+    'a stale robotPack from another robot is not saved with this one');
+  demo.params.scene = 'unitree_go2/scene.xml';
+  eq(bridge.serializeSnapshot().robotPack, { id: 'unitree_go2', commit: 'main' },
+    'a folder never loaded through a pack keeps the old crawler reference');
+
+  let refused = false;
+  try {
+    await bridge.applySnapshot({ schemaVersion: 3, entryXmlPath: '../scene.xml', robotPack: { id: 'franka_panda' }, files: [] });
+  } catch (_) { refused = true; }
+  check(refused, 'a maker folder of ".." is refused before anything is deleted');
+}
+
+{
   // Saved state beats the home pose — it is where the user actually left off.
   const { bridge, demo } = newBridge();
   let homePoseApplied = null;

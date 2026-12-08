@@ -80,7 +80,13 @@ export function readModelStats(model) {
  *                                           Generated files, paths relative to the scene dir.
  * @param {string} [spec.entryXmlPath]       Defaults to "<sceneName>/scene.xml".
  * @param {Function} [spec.onProgress]       Forwarded to ensureRobotPack.
- * @param {object|number} [spec.settle]      Passed to settle(); see below.
+ * @param {object} [spec.packCache]          Byte cache for the pack; defaults to IndexedDB.
+ * @param {object|number} [spec.settle]      Passed to settle(); see below. 0 skips it.
+ * @param {Function} [spec.compose]          Called once the pack is on disk and before
+ *   anything is compiled, as compose({ sceneDir, root, pack }) where pack is
+ *   { id, entry, homePose, paths } or null. Returns { files, entryXmlPath } to add.
+ *   The environment loader uses this to measure the robot from its real files and
+ *   write the room around it, on the same code path as every other generated scene.
  * @returns {Promise<{ entryXmlPath: string, sceneDir: string, modelStats: object,
  *                    patched: object[], packPaths: string[] }>}
  *   packPaths are the robot's own files, relative to sceneDir. The caller needs them
@@ -103,12 +109,26 @@ export async function writeGeneratedScene(demo, spec) {
   let patched = [];
   let homePose = null;
   let packPaths = [];
+  let packEntry = null;
   if (robotPack) {
-    ({ patched, homePose, paths: packPaths } =
-      await ensureRobotPack(demo.mujoco, robotPack, sceneDir, { onProgress }));
+    ({ patched, homePose, paths: packPaths, entry: packEntry } =
+      await ensureRobotPack(demo.mujoco, robotPack, sceneDir,
+        spec.packCache ? { onProgress, cache: spec.packCache } : { onProgress }));
   }
 
-  for (const file of files) {
+  let allFiles = files;
+  let requestedEntry = spec.entryXmlPath;
+  if (typeof spec.compose === 'function') {
+    const composed = await spec.compose({
+      sceneDir,
+      root,
+      pack: robotPack ? { id: robotPack, entry: packEntry, homePose, paths: packPaths } : null,
+    }) || {};
+    if (Array.isArray(composed.files)) allFiles = [...files, ...composed.files];
+    if (composed.entryXmlPath) requestedEntry = composed.entryXmlPath;
+  }
+
+  for (const file of allFiles) {
     const rel = safeRelativePath(file.path);
     const full = `${root}/${rel}`;
     ensureParentDirs(FS, full);
@@ -121,8 +141,8 @@ export async function writeGeneratedScene(demo, spec) {
   // has to be confined to this scene's directory too. Nothing passes it today, but
   // APPLY_SCENE will forward it straight from the agent's payload, and an
   // unvalidated "../../foo.xml" would aim the compile anywhere in MEMFS.
-  const entryXmlPath = spec.entryXmlPath
-    ? resolveEntryXmlPath(spec.entryXmlPath, sceneDir)
+  const entryXmlPath = requestedEntry
+    ? resolveEntryXmlPath(requestedEntry, sceneDir)
     : `${sceneDir}/scene.xml`;
   if (!FS.analyzePath(`/working/${entryXmlPath}`).exists) {
     throw new Error(`Entry file ${entryXmlPath} was not written.`);

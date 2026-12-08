@@ -1,0 +1,42 @@
+<mujoco model="fixture upload arm">
+  <!-- A stand-in for a user's upload, written the way uploads usually are: degree
+       angle units, Euler angles, its own floor and light, and a home keyframe. The
+       environment gate places it in every room to show that composition copes with
+       all of that, not only with the curated packs. -->
+  <compiler angle="degree"/>
+  <option timestep="0.002" integrator="implicitfast"/>
+  <default>
+    <joint damping="3" armature="0.02"/>
+    <geom rgba="0.75 0.75 0.78 1"/>
+  </default>
+  <worldbody>
+    <light name="upload_light" pos="0 0 3" dir="0 0 -1"/>
+    <geom name="upload_floor" type="plane" size="2 2 0.05" rgba="0.6 0.6 0.6 1"/>
+    <body name="base">
+      <geom name="base_plate" type="cylinder" size="0.08 0.02" pos="0 0 0.02" mass="2" rgba="0.2 0.2 0.22 1"/>
+      <body name="link1" pos="0 0 0.04">
+        <joint name="j1" type="hinge" axis="0 0 1" range="-170 170"/>
+        <geom name="link1_geom" type="capsule" fromto="0 0 0.02 0 0 0.24" size="0.04" mass="1.0"/>
+        <body name="link2" pos="0 0 0.26" euler="0 0 0">
+          <joint name="j2" type="hinge" axis="0 1 0" range="-100 100"/>
+          <geom name="link2_geom" type="capsule" fromto="0 0 0 0.26 0 0" size="0.035" mass="0.8"/>
+          <body name="link3" pos="0.26 0 0" euler="0 10 0">
+            <joint name="j3" type="hinge" axis="0 1 0" range="-130 130"/>
+            <geom name="link3_geom" type="capsule" fromto="0 0 0 0.2 0 0" size="0.03" mass="0.5"/>
+            <body name="tool" pos="0.22 0 0">
+              <geom name="tool_geom" type="box" size="0.02 0.03 0.02" mass="0.1" rgba="0.9 0.5 0.1 1"/>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="a1" joint="j1" kp="120"/>
+    <position name="a2" joint="j2" kp="200"/>
+    <position name="a3" joint="j3" kp="120"/>
+  </actuator>
+  <keyframe>
+    <key name="home" qpos="0 -0.35 1.1" ctrl="0 -0.35 1.1"/>
+  </keyframe>
+</mujoco>

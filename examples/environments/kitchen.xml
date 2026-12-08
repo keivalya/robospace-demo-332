@@ -1,0 +1,136 @@
+<!--
+  RoboSpace environment: kitchen (v1).
+
+  Room coordinates: origin at the centre of the floor, +x east, +y toward the back
+  wall, z up, metres. The room is a cutaway: walls on the back and both sides, the
+  south side open so the camera can look in.
+
+  This file is never loaded as-is by the simulator. environmentComposer.js includes
+  the robot first, copies this file's <asset> and <worldbody> contents, and wraps the
+  worldbody in a <frame> that places the room around the robot. That is why the rules
+  below are strict (docs/environments.md has the reasoning):
+
+    * no <compiler>, <option>, <default>, <visual> or <statistic>: the robot's own
+      settings must stay authoritative, and a top-level default here would merge
+      into the robot's
+    * rotations as quat only, never euler or axisangle: the robot's compiler decides
+      whether angles are degrees or radians (Panda says radians)
+    * every name starts with rs_env_ so it cannot collide with a robot's names
+    * procedural textures and primitives only: no files to resolve against the
+      robot's meshdir/texturedir
+    * visual-only detail has contype="0" conaffinity="0"; everything else collides
+    * free bodies rest exactly on the surface beneath them, with a realistic mass
+
+  The workstations and floor areas a robot can be placed at are declared in
+  environments.js, in these same room coordinates.
+
+  Note for editors: XML forbids a double hyphen inside a comment.
+-->
+<mujoco model="RoboSpace kitchen">
+  <asset>
+    <texture name="rs_env_kitchen_tiles" type="2d" builtin="checker" mark="edge"
+      rgb1="0.86 0.85 0.81" rgb2="0.80 0.79 0.75" markrgb="0.68 0.67 0.64" width="256" height="256"/>
+    <material name="rs_env_kitchen_floor" texture="rs_env_kitchen_tiles" texrepeat="10 9" reflectance="0.05"/>
+    <material name="rs_env_kitchen_wall" rgba="0.93 0.91 0.86 1"/>
+    <material name="rs_env_kitchen_cabinet" rgba="0.36 0.47 0.44 1"/>
+    <material name="rs_env_kitchen_door" rgba="0.40 0.52 0.49 1"/>
+    <material name="rs_env_kitchen_worktop" rgba="0.90 0.89 0.86 1"/>
+    <material name="rs_env_kitchen_oak" rgba="0.66 0.50 0.34 1"/>
+    <material name="rs_env_kitchen_steel" rgba="0.74 0.76 0.78 1" specular="0.6" shininess="0.6"/>
+    <material name="rs_env_kitchen_black" rgba="0.10 0.10 0.11 1"/>
+    <material name="rs_env_kitchen_fridge" rgba="0.88 0.89 0.90 1"/>
+    <material name="rs_env_kitchen_glass" rgba="0.66 0.80 0.90 1"/>
+    <material name="rs_env_kitchen_brass" rgba="0.78 0.62 0.32 1"/>
+    <material name="rs_env_kitchen_ceramic" rgba="0.95 0.94 0.90 1"/>
+    <material name="rs_env_kitchen_fruit_a" rgba="0.86 0.42 0.16 1"/>
+    <material name="rs_env_kitchen_fruit_b" rgba="0.58 0.70 0.22 1"/>
+    <material name="rs_env_kitchen_board" rgba="0.74 0.58 0.40 1"/>
+  </asset>
+
+  <worldbody>
+    <light name="rs_env_kitchen_key" pos="1.0 -1.5 3.4" dir="-0.25 0.35 -1" directional="true"
+      diffuse="0.75 0.74 0.70" castshadow="true"/>
+    <light name="rs_env_kitchen_fill" pos="-1.6 0.4 2.5" dir="0.3 0.1 -1" diffuse="0.25 0.25 0.27"
+      castshadow="false"/>
+
+    <geom name="rs_env_floor" type="plane" size="2.5 2.2 0.05" material="rs_env_kitchen_floor"/>
+
+    <!-- Room shell: 5.0 m x 4.4 m, 2.6 m high. Thin boxes, not planes. -->
+    <geom name="rs_env_wall_back" type="box" size="2.6 0.05 1.3" pos="0 2.25 1.3" material="rs_env_kitchen_wall"/>
+    <geom name="rs_env_wall_left" type="box" size="0.05 2.25 1.3" pos="-2.55 0 1.3" material="rs_env_kitchen_wall"/>
+    <geom name="rs_env_wall_right" type="box" size="0.05 2.25 1.3" pos="2.55 0 1.3" material="rs_env_kitchen_wall"/>
+    <geom name="rs_env_window" type="box" size="0.36 0.004 0.42" pos="-0.9 2.196 1.62"
+      material="rs_env_kitchen_glass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_window_sill" type="box" size="0.42 0.05 0.015" pos="-0.9 2.16 1.19"
+      material="rs_env_kitchen_ceramic" contype="0" conaffinity="0"/>
+
+    <!-- Counter run along the back wall: x -2.5..1.1, front edge y=1.58, top z=0.90. -->
+    <geom name="rs_env_counter_plinth" type="box" size="1.8 0.26 0.05" pos="-0.7 1.94 0.05" material="rs_env_kitchen_black"/>
+    <geom name="rs_env_counter_body" type="box" size="1.8 0.29 0.38" pos="-0.7 1.91 0.48" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_counter_top" type="box" size="1.8 0.31 0.02" pos="-0.7 1.89 0.88" material="rs_env_kitchen_worktop"/>
+    <geom name="rs_env_counter_door_1" type="box" size="0.28 0.004 0.34" pos="-2.18 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_door_2" type="box" size="0.28 0.004 0.34" pos="-1.58 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_door_3" type="box" size="0.28 0.004 0.34" pos="-0.98 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_door_4" type="box" size="0.28 0.004 0.34" pos="-0.38 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_door_5" type="box" size="0.28 0.004 0.34" pos="0.22 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_door_6" type="box" size="0.28 0.004 0.34" pos="0.80 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_1" type="box" size="0.08 0.008 0.008" pos="-2.18 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_2" type="box" size="0.08 0.008 0.008" pos="-1.58 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_3" type="box" size="0.08 0.008 0.008" pos="-0.98 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_4" type="box" size="0.08 0.008 0.008" pos="-0.38 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_5" type="box" size="0.08 0.008 0.008" pos="0.22 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_counter_handle_6" type="box" size="0.08 0.008 0.008" pos="0.80 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+
+    <!-- Sink and tap under the window, hob to the right. -->
+    <geom name="rs_env_sink" type="box" size="0.36 0.21 0.002" pos="-0.9 1.92 0.902" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_tap_column" type="cylinder" size="0.016 0.14" pos="-0.9 2.12 1.04" material="rs_env_kitchen_steel"/>
+    <geom name="rs_env_tap_spout" type="capsule" fromto="-0.9 2.12 1.17 -0.9 1.98 1.17" size="0.012" material="rs_env_kitchen_steel"/>
+    <geom name="rs_env_hob" type="box" size="0.30 0.25 0.003" pos="0.45 1.90 0.903" material="rs_env_kitchen_black" contype="0" conaffinity="0"/>
+    <geom name="rs_env_hob_ring_1" type="cylinder" size="0.075 0.001" pos="0.30 1.78 0.907" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_hob_ring_2" type="cylinder" size="0.075 0.001" pos="0.60 1.78 0.907" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_hob_ring_3" type="cylinder" size="0.060 0.001" pos="0.30 2.02 0.907" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_hob_ring_4" type="cylinder" size="0.060 0.001" pos="0.60 2.02 0.907" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+
+    <!-- Wall cabinets either side of the window. -->
+    <geom name="rs_env_upper_left" type="box" size="0.60 0.17 0.35" pos="-1.90 2.03 1.80" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_upper_right" type="box" size="0.80 0.17 0.35" pos="0.30 2.03 1.80" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_upper_left_door" type="box" size="0.58 0.004 0.33" pos="-1.90 1.857 1.80" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+    <geom name="rs_env_upper_right_door" type="box" size="0.78 0.004 0.33" pos="0.30 1.857 1.80" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
+
+    <!-- Fridge. -->
+    <geom name="rs_env_fridge" type="box" size="0.40 0.35 0.95" pos="1.65 1.85 0.95" material="rs_env_kitchen_fridge"/>
+    <geom name="rs_env_fridge_seam" type="box" size="0.40 0.004 0.004" pos="1.65 1.497 1.25" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_fridge_handle_top" type="box" size="0.012 0.012 0.18" pos="1.32 1.48 1.52" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_fridge_handle_low" type="box" size="0.012 0.012 0.18" pos="1.32 1.48 0.98" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
+    <geom name="rs_env_pantry" type="box" size="0.18 0.30 1.05" pos="2.30 1.90 1.05" material="rs_env_kitchen_cabinet"/>
+
+    <!-- Island in the middle: x -0.9..0.9, y -0.5..0.4, top z=0.90. Aisle to the counter is 1.18 m. -->
+    <geom name="rs_env_island_body" type="box" size="0.84 0.40 0.43" pos="0 -0.05 0.43" material="rs_env_kitchen_oak"/>
+    <geom name="rs_env_island_top" type="box" size="0.90 0.45 0.02" pos="0 -0.05 0.88" material="rs_env_kitchen_worktop"/>
+    <geom name="rs_env_pendant_cord_1" type="capsule" fromto="-0.45 -0.05 2.6 -0.45 -0.05 2.05" size="0.004" material="rs_env_kitchen_black" contype="0" conaffinity="0"/>
+    <geom name="rs_env_pendant_cord_2" type="capsule" fromto="0.45 -0.05 2.6 0.45 -0.05 2.05" size="0.004" material="rs_env_kitchen_black" contype="0" conaffinity="0"/>
+    <geom name="rs_env_pendant_1" type="cylinder" size="0.11 0.07" pos="-0.45 -0.05 1.98" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+    <geom name="rs_env_pendant_2" type="cylinder" size="0.11 0.07" pos="0.45 -0.05 1.98" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+
+    <!-- Small round dining table, front left. -->
+    <geom name="rs_env_table_base" type="cylinder" size="0.25 0.015" pos="-1.65 -1.35 0.015" material="rs_env_kitchen_black"/>
+    <geom name="rs_env_table_stem" type="cylinder" size="0.05 0.35" pos="-1.65 -1.35 0.38" material="rs_env_kitchen_black"/>
+    <geom name="rs_env_table_top" type="cylinder" size="0.48 0.02" pos="-1.65 -1.35 0.74" material="rs_env_kitchen_oak"/>
+    <geom name="rs_env_fruit_bowl" type="cylinder" size="0.13 0.03" pos="-1.65 -1.35 0.79" material="rs_env_kitchen_ceramic"/>
+    <geom name="rs_env_fruit_1" type="sphere" size="0.04" pos="-1.69 -1.33 0.84" material="rs_env_kitchen_fruit_a" contype="0" conaffinity="0"/>
+    <geom name="rs_env_fruit_2" type="sphere" size="0.04" pos="-1.60 -1.37 0.84" material="rs_env_kitchen_fruit_b" contype="0" conaffinity="0"/>
+    <geom name="rs_env_fruit_3" type="sphere" size="0.038" pos="-1.66 -1.42 0.84" material="rs_env_kitchen_fruit_a" contype="0" conaffinity="0"/>
+
+    <!-- Loose things that can be moved. -->
+    <body name="rs_env_cutting_board" pos="-0.25 1.93 0.911">
+      <freejoint name="rs_env_cutting_board"/>
+      <inertial pos="0 0 0" mass="0.45" diaginertia="0.00217815 0.00487815 0.00702"/>
+      <geom type="box" size="0.18 0.12 0.011" mass="0.45" material="rs_env_kitchen_board"/>
+    </body>
+    <body name="rs_env_kettle" pos="0.88 1.92 0.98">
+      <freejoint name="rs_env_kettle"/>
+      <inertial pos="0 0 0" mass="0.9" diaginertia="0.00318562 0.00318562 0.00253125"/>
+      <geom type="cylinder" size="0.075 0.08" mass="0.9" material="rs_env_kitchen_steel"/>
+    </body>
+  </worldbody>
+</mujoco>

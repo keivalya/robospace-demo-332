@@ -1,0 +1,5 @@
+# Native MuJoCo for the physics-parity reference generator (tools/physics/native_reference.py).
+# Pinned to the exact version of the @mujoco/mujoco WASM build in package.json, so a
+# difference between the two is an engine-build difference, never a version bump.
+mujoco==3.14.0
+numpy>=1.26
