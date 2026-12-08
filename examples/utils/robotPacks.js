@@ -24,7 +24,11 @@
 // Packs are large (Panda 32.7 MB, Stretch 3 72.8 MB), so decoded bytes are cached
 // in IndexedDB keyed by the pinned commit — the second load of a robot is local.
 
-import { MENAGERIE_COMMIT, ROBOT_MANIFESTS as MENAGERIE_MANIFESTS } from './robotManifests.js';
+import {
+  MENAGERIE_COMMIT,
+  ROBOT_MANIFESTS as MENAGERIE_MANIFESTS,
+  PACK_ID_BY_MENAGERIE_PATH,
+} from './robotManifests.js';
 import { fetchBytesWithRetry } from './fetchRetry.js';
 import { METAWORLD_MANIFESTS } from './metaworldManifest.js';
 import { selectedImpl } from './mujocoModule.js';
@@ -39,10 +43,28 @@ const CONCURRENCY = 8;
 const DB_NAME = 'robospace_robot_packs';
 const STORE = 'files';
 
-export { MENAGERIE_COMMIT, ROBOT_MANIFESTS };
+export { MENAGERIE_COMMIT, ROBOT_MANIFESTS, PACK_ID_BY_MENAGERIE_PATH };
 
 export function listRobotPacks() {
   return Object.keys(ROBOT_MANIFESTS);
+}
+
+/** Own-property lookup; ids arrive from Python, the bridge and saved projects. */
+export function getRobotManifest(packId) {
+  return Object.prototype.hasOwnProperty.call(ROBOT_MANIFESTS, packId) ? ROBOT_MANIFESTS[packId] : null;
+}
+
+/** The commit a pack is pinned to: its own pin when it has one, else Menagerie's. */
+export function packCommit(packId) {
+  const m = getRobotManifest(packId);
+  return (m && m.commit) || MENAGERIE_COMMIT;
+}
+
+/** Pack id for a Menagerie dropdown path ("unitree_go2/scene.xml"), or null. */
+export function packIdForMenageriePath(xmlPath) {
+  return Object.prototype.hasOwnProperty.call(PACK_ID_BY_MENAGERIE_PATH, xmlPath)
+    ? PACK_ID_BY_MENAGERIE_PATH[xmlPath]
+    : null;
 }
 
 function sourceOf(manifest) {
@@ -224,10 +246,17 @@ export function extractAndStripKeyframes(xml) {
     break;   // first keyframe only — conventionally "home"
   }
 
-  const stripped = xml.replace(
+  let stripped = xml.replace(
     /<keyframe\b[\s\S]*?<\/keyframe>/g,
     '<!-- robospace: <keyframe> removed; its pose is applied as state after load, because a keyframe sized for the robot\'s nq aborts mj_makeData once the scene adds any joint -->',
   );
+  // A file that held nothing but keyframes (aloha's keyframe_ctrl.xml) is now an empty
+  // <mujoco>, and MuJoCo refuses to include one ("Empty include file"). An empty
+  // <custom/> keeps it a valid include and adds nothing to the model.
+  if (stripped !== xml) {
+    const body = /<mujoco\b[^>]*>([\s\S]*)<\/mujoco>/.exec(stripped.replace(/<!--[\s\S]*?-->/g, ''));
+    if (body && !/<[A-Za-z]/.test(body[1])) stripped = stripped.replace(/<\/mujoco>(?![\s\S]*<\/mujoco>)/, '  <custom/>\n</mujoco>');
+  }
   return { xml: stripped, homePose };
 }
 
@@ -304,7 +333,11 @@ async function fetchBytes(fetchImpl, upstreamDir, file, src, opts = {}) {
  * @param {(p: {done:number,total:number,bytes:number,totalBytes:number,path:string}) => void} [opts.onProgress]
  * @param {{get:Function,set:Function}} [opts.cache]   Defaults to IndexedDB.
  * @param {Function} [opts.fetchImpl]                  Defaults to global fetch.
- * @returns {Promise<{ entry: string, paths: string[] }>} entry is relative to sceneDir.
+ * @param {boolean} [opts.includeScene]                Also fetch Menagerie's own scene
+ *   wrapper (manifest.scene + sceneFiles), for showing a robot the way Menagerie does.
+ *   Off for generated scenes and environments, which write their own scene file and
+ *   must never have it mistaken for a pack file.
+ * @returns {Promise<{ entry: string, scene: string|null, paths: string[] }>} relative to sceneDir.
  */
 export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
   // Own-property lookup only: packId comes from a model tool call, and a bare index
@@ -327,7 +360,10 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
   const root = `/working/${sceneDir}`.replace(/\/+$/, '');
   ensureDir(FS, root);
 
-  const { files, upstreamDir } = manifest;
+  const { upstreamDir } = manifest;
+  const files = opts.includeScene && manifest.sceneFiles
+    ? [...manifest.files, ...manifest.sceneFiles]
+    : manifest.files;
   let done = 0;
   let bytes = 0;
   const patched = [];
@@ -369,7 +405,7 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
     done += 1;
     bytes += data.byteLength;
     if (onProgress) {
-      onProgress({ done, total: files.length, bytes, totalBytes: manifest.totalBytes, path: file.path });
+      onProgress({ done, total: files.length, bytes, totalBytes: Math.max(manifest.totalBytes, bytes), path: file.path });
     }
   };
 
@@ -385,5 +421,11 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
   });
   await Promise.all(workers);
 
-  return { entry: manifest.entry, paths: files.map((f) => f.path), patched, homePose };
+  return {
+    entry: manifest.entry,
+    scene: opts.includeScene && manifest.scene ? manifest.scene : null,
+    paths: files.map((f) => f.path),
+    patched,
+    homePose,
+  };
 }

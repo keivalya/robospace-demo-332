@@ -28,10 +28,34 @@ const MODULE_VERSION = (() => {
 })();
 const versioned = (specifier) => (MODULE_VERSION ? `${specifier}?v=${MODULE_VERSION}` : specifier);
 // These startup fixes must refresh with the release, including for returning users.
-const [{ FileUploadManager }, { resolveInitialScene, readStoredScene, forgetStoredScene, DEFAULT_SCENE }] = await Promise.all([
+const [
+  { FileUploadManager },
+  { resolveInitialScene, readStoredScene, forgetStoredScene, DEFAULT_SCENE },
+  { EnvironmentController, installEnvironmentGlobals },
+  { TilePicker },
+  { makePickerItems },
+  { ROBOT_CATALOG, ROBOT_GROUPS, ROOM_THUMBNAILS },
+] = await Promise.all([
   import(versioned('./utils/FileUploadManager.js')),
   import(versioned('./utils/initialScene.js')),
+  import(versioned('./utils/environmentUI.js')),
+  import(versioned('./utils/tilePicker.js')),
+  import(versioned('./utils/pickerItems.js')),
+  import(versioned('./utils/robotCatalog.js')),
 ]);
+
+// Thumbnails are rendered by `npm run thumbnails` into examples/thumbnails/. A relative
+// URL drops main.js's ?v=, so carry it over: a re-render ships with an index.html bump.
+const thumbUrl = (rel) => {
+  if (!rel) return null;
+  const url = new URL(`./thumbnails/${rel}`, import.meta.url);
+  if (MODULE_VERSION) url.searchParams.set('v', MODULE_VERSION);
+  return url.href;
+};
+const pickerItems = makePickerItems({
+  catalog: ROBOT_CATALOG, groups: ROBOT_GROUPS, rooms: ROOM_THUMBNAILS, thumbUrl,
+});
+
 
 // Upper bound on physics steps in a single animation frame. The catch-up loop is
 // driven by wall clock, so with a small enough timestep one frame can ask for tens
@@ -397,53 +421,12 @@ export class RoboSpaceDemo {
   }
 
   async setupToolbar() {
-    // Scene selector
+    // Robot selector. The <select> stays the source of truth for every caller that
+    // reads or sets it; the picture grid mounted below is a view on top of it.
     const sceneSelector = document.getElementById('scene-selector');
     if (sceneSelector) {
-      sceneSelector.innerHTML = '';
-
-      // Default scene optgroup
-      const defaultGroup = document.createElement('optgroup');
-      defaultGroup.label = 'Default Scene';
-      const ur5eOption = document.createElement('option');
-      ur5eOption.value = 'universal_robots_ur5e/scene.xml';
-      ur5eOption.textContent = 'Universal Robots UR5e';
-      if (ur5eOption.value === this.params.scene) ur5eOption.selected = true;
-      defaultGroup.appendChild(ur5eOption);
-      sceneSelector.appendChild(defaultGroup);
-
-      // Group Menagerie models by category
-      const categoriesMap = new Map();
-      if (Array.isArray(MENAGERIE_MODELS)) {
-        MENAGERIE_MODELS.forEach((m) => {
-          if (!m.xml_path || m.xml_path === 'universal_robots_ur5e/scene.xml') return;
-          const cat = m.category_label || 'Other';
-          if (!categoriesMap.has(cat)) categoriesMap.set(cat, []);
-          categoriesMap.get(cat).push(m);
-        });
-      }
-
-      const categoryOrder = ['Arm', 'Quadruped', 'Humanoid', 'Gripper', 'Mobile Manipulator', 'Drone', 'Other'];
-      const sortedCategories = Array.from(categoriesMap.keys()).sort((a, b) => {
-        let ia = categoryOrder.indexOf(a);
-        let ib = categoryOrder.indexOf(b);
-        if (ia === -1) ia = 999;
-        if (ib === -1) ib = 999;
-        return ia - ib;
-      });
-
-      sortedCategories.forEach((catName) => {
-        const optGroup = document.createElement('optgroup');
-        optGroup.label = `${catName}s (${categoriesMap.get(catName).length})`;
-        categoriesMap.get(catName).forEach((m) => {
-          const option = document.createElement('option');
-          option.value = m.xml_path;
-          option.textContent = `${m.name} — ${m.maker}`;
-          if (m.xml_path === this.params.scene) option.selected = true;
-          optGroup.appendChild(option);
-        });
-        sceneSelector.appendChild(optGroup);
-      });
+      // The default robot, then the picker's filter groups in order.
+      pickerItems.buildRobotOptions(sceneSelector, MENAGERIE_MODELS, this.params.scene);
 
       // Ensure current scene option exists if custom
       if (!sceneSelector.querySelector(`option[value="${CSS.escape(this.params.scene)}"]`)) {
@@ -458,6 +441,16 @@ export class RoboSpaceDemo {
 
       sceneSelector.addEventListener('change', async (e) => {
         const selectedXmlPath = e.target.value;
+        // With a room active, a new robot goes into the same room rather than
+        // replacing the room with the robot's own Menagerie scene.
+        if (this.environments?.active) {
+          try {
+            if (await this.environments.replaceRobot(selectedXmlPath)) return;
+          } catch (_) {
+            this.environments.refresh();   // apply() reported it; the room is unchanged
+            return;
+          }
+        }
         this.params.scene = selectedXmlPath;
         try { localStorage.setItem(STORAGE_KEY_SCENE, this.params.scene); } catch (_) {}
 
@@ -500,6 +493,52 @@ export class RoboSpaceDemo {
       });
     }
 
+    // Environment selector: a room around whichever robot is loaded.
+    // say() is defined further down this module; it is only called on user action,
+    // long after the module has finished evaluating.
+    this.environments = new EnvironmentController(this, {
+      versioned,
+      say: (text, level) => say(text, level),
+    });
+    const environmentSelector = document.getElementById('environment-selector');
+    this.environments.mount(environmentSelector);
+    installEnvironmentGlobals(this.environments);
+
+    // The pictures. Uploading lives in the robot grid's last tile.
+    if (environmentSelector) {
+      this.environmentPicker = new TilePicker(environmentSelector, {
+        name: 'Environment',
+        layout: 'cards',
+        isBusy: () => !!this.environments?.busy,
+        describe: (option) => pickerItems.describeRoom(option, sceneSelector
+          && [...sceneSelector.querySelectorAll('option')].find((o) => o.value === sceneSelector.value)),
+      });
+    }
+    if (sceneSelector) {
+      this.robotPicker = new TilePicker(sceneSelector, {
+        name: 'Robot',
+        layout: 'grid',
+        columns: 6,
+        visibleRows: 3,
+        search: {
+          placeholder: `Search ${Object.keys(ROBOT_CATALOG).length} robots`,
+          empty: (q) => `No robot matches "${q}". Upload your own:`,
+        },
+        groups: [...ROBOT_GROUPS, { id: 'yours', label: 'Yours' }],
+        extraTiles: [{
+          key: 'upload',
+          label: 'Upload robot',
+          sublabel: '.xml · .urdf · .zip',
+          title: 'Upload your own robot: MJCF (.xml), URDF, or a .zip with its meshes',
+          glyph: 'upload',
+          onChoose: () => this.fileUploadManager?.openDialog(),
+        }],
+        describe: pickerItems.describeRobot,
+        // "Robot only" shows the current robot.
+        onSync: () => this.environmentPicker?.refresh(),
+      });
+    }
+
     // Live plot toggle (floating overlay button)
     const plotBtn = document.getElementById('plot-toggle-button');
     if (plotBtn) plotBtn.addEventListener('click', () => {
@@ -532,11 +571,6 @@ export class RoboSpaceDemo {
       }
     });
 
-    // Upload Robot (next to scene selector)
-    const uploadBtn = document.getElementById('upload-robot-btn');
-    if (uploadBtn) uploadBtn.addEventListener('click', () => {
-      if (this.fileUploadManager) this.fileUploadManager.openDialog();
-    });
   }
 
   setupProgramControls() {
@@ -736,6 +770,7 @@ export class RoboSpaceDemo {
       }
 
       this._onSceneLoaded();
+      this.environments?.refresh();
 
       // Camera reset — skipped when the parent bridge is restoring a saved camera
       if (!this.parentBridge?.suppressCameraReset) {
@@ -1242,7 +1277,9 @@ console.log('[robospace] ready');
 window.robospaceListRobots = () => {
   // Static import would be cleaner, but keeping the manifest out of the initial
   // module graph avoids paying for it on a page load that never loads a robot.
-  return ['franka_panda', 'stretch_3', 'robotstudio_so101'];
+  // These are the curated packs; every Menagerie robot in the Robot picker is also a
+  // pinned pack, and load_environment(robot=...) accepts any of their ids.
+  return ['franka_panda', 'universal_robots_ur5e', 'stretch_3', 'robotstudio_so101'];
 };
 
 // These loaders are driven from the Python editor as often as from the console, and a
@@ -1320,8 +1357,13 @@ window.robospaceLoadRobot = async (packId = 'franka_panda') => {
 // default torquescale 1 leave the hand sagging ~19 cm below the mocap target,
 // tracking it loosely, which reads as a broken policy.
 //
-// With the patch, this build matches the inference board to 4.17e-7 over 300
-// physics steps. See test/metaworld-parity.test.mjs and vla_model/docs/metaworld.md.
+// With the patch, the default build (MuJoCo 3.14.0) settles to within 1.5e-4 of
+// the inference board and holds a ~2.6 mm offset while driving: the board runs
+// MuJoCo 3.3.0 (pinned by metaworld), so that gap is the version bump, not the
+// browser. (The 4.17e-7 once quoted here was the legacy 3.3.2 build.) Against
+// native MuJoCo 3.14.0 itself, test/physics-parity.test.mjs measures the robot's
+// dofs agreeing to 6e-11 or better over 2 s. See test/metaworld-parity.test.mjs
+// and vla_model/docs/metaworld.md.
 
 const MW_WELD_EQ_DATA = [0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 5.0];
 const MW_HAND_INIT = [0, 0.6, 0.2];

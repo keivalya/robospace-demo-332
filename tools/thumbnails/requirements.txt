@@ -1,0 +1,6 @@
+# Native MuJoCo and Pillow for tools/thumbnails/render.py. Same MuJoCo as the WASM build,
+# so a robot that compiles in the app compiles here. The physics venv can hold both:
+#   tools/physics/.venv/bin/pip install -r tools/thumbnails/requirements.txt
+mujoco==3.14.0
+numpy>=1.26
+Pillow>=10

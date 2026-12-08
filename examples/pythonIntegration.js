@@ -1344,7 +1344,7 @@ _MW_SIGNATURE_DRAWER_X = 0.0274
 # The browser renders with three.js and WebGL where the board uses MuJoCo's
 # OSMesa rasteriser, and that is the one link in this pipeline that cannot be
 # checked off-browser -- everything else is pinned by
-# test/metaworld-parity.test.mjs (physics to 4.17e-7) and bench/e2e_metaworld.py
+# test/metaworld-parity.test.mjs (physics within 2.6 mm of the board's older MuJoCo) and bench/e2e_metaworld.py
 # (8/8 with the sentence, 0/8 against it, over HTTP). A signature rather than a
 # whole image because it travels in source and only has to catch gross mismatch:
 # a missing floor, stripped materials rendering black, a wrong camera.
@@ -2966,7 +2966,8 @@ def help_api():
         ('state', ['get_qpos', 'get_qvel', 'set_qpos', 'set_qvel', 'get_joint',
                    'set_joint', 'reset', 'reset_keyframe', 'step', 'forward', 'kinematics']),
         ('time', ['get_time', 'get_steps', 'dt', 'is_paused']),
-        ('scenes (these DO need await)', ['list_robots', 'load_robot', 'load_scene']),
+        ('scenes (these DO need await)', ['list_robots', 'load_robot', 'load_scene',
+                                          'list_environments', 'load_environment', 'environment_info']),
         ('sensors', ['sensor', 'sensors', 'sensor_names', 'sensor_info', 'get_sensor_data', 'print_sensors']),
         ('cameras', ['camera_names', 'camera_info', 'camera_image', 'show_camera', 'hide_camera', 'get_camera_names', 'get_camera_info', 'print_cameras']),
     ]
@@ -3140,13 +3141,16 @@ async def load_scene(xml, robot=None, name='python_scene'):
     The entry file to include is "panda.xml" for franka_panda and "stretch.xml"
     for stretch_3.
 
-    Three rules the loader cannot fix for you:
+    Rules the loader cannot fix for you:
       * <include> must be the FIRST element inside <mujoco>, or the robot's home
         pose lands on the wrong joints.
-      * Emit exactly one horizontal ground plane; the renderer draws every plane
-        as a fixed 100x100 mirror and ignores its size and rotation.
-      * Image-file textures do not work in this build. Use builtin="checker",
-        "flat" or "gradient".
+      * The robot cannot be moved by wrapping the <include> in <body pos=...>;
+        that does not compile. Move everything else instead, for example inside
+        a <frame pos=... quat=...>, which is what load_environment() does.
+      * Planes are drawn at their own size (size 0 means 100 m). Use thin boxes
+        for walls and ramps; a plane's rotation is honoured but a box is safer.
+
+    For a ready-made room around the robot, see load_environment().
 
     Raises on a compile error, with MuJoCo's diagnostic when it gave one.
     """
@@ -3157,6 +3161,55 @@ async def load_scene(xml, robot=None, name='python_scene'):
     print(f"Loaded '{name}': nq={stats.nq} nv={stats.nv} nu={stats.nu} nbody={stats.nbody} ngeom={stats.ngeom}")
     print("Actuators: " + ", ".join(list(stats.actuatorNames)))
     return result
+
+def list_environments():
+    """Rooms accepted by load_environment()."""
+    return [e['id'] for e in json.loads(window.robospaceListEnvironments())]
+
+async def load_environment(name, robot=None):
+    """Put a robot in a room: 'living_room', 'kitchen' or 'warehouse'. Must be awaited.
+
+        await load_environment('kitchen')                       # the robot already loaded
+        await load_environment('warehouse', robot='stretch_3')
+        info = environment_info()
+        print(info['surface']['height'], [p['name'] for p in info['props']])
+
+    The robot keeps its own frame: (0, 0, 0) is still its base, and the room is
+    placed around it. A fixed arm stands on a work surface (a counter, a desk, or
+    a pedestal beside a conveyor), a mobile robot stands on the floor next to one,
+    and a few task objects are set on that surface within reach. So a script
+    written for the robot alone keeps working: for an arm on a counter,
+    move_to('body:hand', pos=[0.5, 0, 0.13]) is 13 cm above the counter.
+
+    'robot' is a pack id: see list_robots(), and every robot in the Robot picker
+    is one. Leave it out to use the robot already loaded, including an upload.
+    The robot is measured from its own model and placed where MuJoCo reports
+    nothing touching; if no such spot exists you get a warning naming what
+    overlaps. Returns environment_info().
+    """
+    raw = await window.robospaceLoadEnvironment(name, robot or '')
+    info = json.loads(raw) if raw else None
+    if info:
+        print(f"{info['robotLabel']} is at the {info['slot']['label']} in the {info['envLabel'].lower()}.")
+        if info.get('surface'):
+            sf = info['surface']
+            print(f"Work surface: {sf['label']}, top at z = {sf['height']:.3f} m.")
+        if info.get('props'):
+            print("Objects: " + ", ".join(p['name'] for p in info['props']))
+        for w in info.get('warnings') or []:
+            print("Warning: " + w)
+    return info
+
+def environment_info():
+    """The current room, in the robot's frame (metres, Z up), or None.
+
+    Keys: envId, envLabel, robotLabel, slot, floorHeight (z of the floor),
+    surface (label, height, corners), props (name, type, size, mass, pos),
+    camera, warnings, notes. A prop's pos is where it started; body_pos(name)
+    says where it is now. Coordinates match body_pos() and move_to().
+    """
+    raw = window.robospaceEnvironmentInfo()
+    return json.loads(raw) if raw else None
 
 def print_cameras():
     """Print all camera information"""
@@ -3913,12 +3966,11 @@ print("Now try the 'Build a scene' example to put objects around it.")`,
 # This is the workbench the 'Pick up a block', 'Pick and place' and 'Sweep a joint'
 # examples expect: a Panda, a red block at (0.5, 0), and a green pad to place it on.
 #
-# Three rules the loader cannot fix for you:
+# Rules the loader cannot fix for you:
 #   * <include> must be FIRST inside <mujoco>, or the robot's home pose lands on the
 #     wrong joints.
-#   * exactly one horizontal ground plane -- every plane renders as a fixed 100x100
-#     mirror and its size and rotation are ignored.
-#   * no image-file textures in this build; use builtin="checker"/"flat"/"gradient".
+#   * one floor plane is enough; a plane is drawn at its own size (0 means 100 m).
+# For a furnished room around the robot instead, try load_environment('kitchen').
 SCENE = """<mujoco model="workbench">
   <include file="panda.xml"/>
   <compiler angle="radian" autolimits="true"/>

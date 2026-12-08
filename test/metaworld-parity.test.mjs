@@ -24,8 +24,9 @@
 //   weaker torque coupling the hand simply sags ~19 cm below the mocap target and
 //   tracks it loosely. A policy driving it looks broken.
 //
-// With the patch applied the agreement is exact. Reference values below were
-// produced on the board under MuJoCo 3.3.0; this build is 3.3.2.
+// With the patch applied the agreement was exact on the legacy 3.3.2 build (4.17e-7).
+// Reference values below were produced on the board under MuJoCo 3.3.0; the default
+// build is now 3.14.0, and BOARD_*_TOL below says how far the version gap moves it.
 //
 //   MW_ASSETS=/path/to/metaworld/assets node --import ./test/register.mjs \
 //     test/metaworld-parity.test.mjs
@@ -49,9 +50,17 @@ import { compileModel, readNames, readModelNames } from '../examples/mujocoUtils
 
 const SRC = process.env.MW_ASSETS
   || '/home/ubuntu/vla_model/.venv/lib/python3.12/site-packages/metaworld/assets';
+// A skipped parity test used to exit 0, so "npm run test:metaworld" was green on
+// every machine without the assets: a pass that had checked nothing. Now it says
+// SKIPPED and fails, unless the caller opts out explicitly.
 if (!fs.existsSync(SRC)) {
-  console.log(`SKIP: no Meta-World assets at ${SRC} (set MW_ASSETS)`);
-  process.exit(0);
+  console.log(`SKIPPED: no Meta-World assets at ${SRC} (set MW_ASSETS). Nothing was checked.`);
+  if (process.env.ALLOW_SKIP === '1') {
+    console.log('ALLOW_SKIP=1: exiting 0 anyway.');
+    process.exit(0);
+  }
+  console.log('Set ALLOW_SKIP=1 to make a skip exit 0.');
+  process.exit(1);
 }
 
 // --- reference values, measured on the board (MuJoCo 3.3.0) ------------------

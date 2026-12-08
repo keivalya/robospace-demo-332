@@ -19,7 +19,7 @@
     <script defer src="https://unpkg.com/blockly/blockly.min.js"></script>
     <script defer src="https://unpkg.com/blockly/python_compressed.js"></script>
     <script defer src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
-    <link rel="stylesheet" href="./style.css?v=70">
+    <link rel="stylesheet" href="./style.css?v=74">
 </head>
 
 <body>
@@ -54,11 +54,13 @@
     <!-- Top bar -->
     <div id="toolbar">
         <div class="toolbar-section toolbar-section-scene">
-            <label class="toolbar-label">Scene</label>
-            <select id="scene-selector" class="toolbar-select"></select>
-            <button type="button" id="upload-robot-btn" class="toolbar-btn" title="Upload custom robot scene">
-                <span class="toolbar-btn-icon">📁</span><span class="toolbar-btn-label">Upload Robot</span>
-            </button>
+            <!-- Each select stays the source of truth; tilePicker.js lays a picture
+                 picker over it and points the label at that picker's button.
+                 Uploading a robot is the robot grid's last tile. -->
+            <label class="toolbar-label" for="scene-selector">Robot</label>
+            <select id="scene-selector" class="toolbar-select" aria-label="Robot"></select>
+            <label class="toolbar-label" for="environment-selector">Environment</label>
+            <select id="environment-selector" class="toolbar-select" disabled title="Loading…"></select>
         </div>
         <div class="toolbar-spacer"></div>
         <div id="sim-status" class="sim-status loading" role="status" aria-live="polite">
@@ -156,7 +158,7 @@
                 <button id="pause-button" class="sim-control" title="Pause/Play (Space)" aria-label="Pause or play simulation">⏸</button>
                 <button id="reset-button" class="sim-control" title="Reset robot (R)" aria-label="Reset robot">↺</button>
             </div>
-            <script type="module" src="./examples/main.js?v=70"></script>
+            <script type="module" src="./examples/main.js?v=74"></script>
         </div>
 
         <!-- Vertical divider -->

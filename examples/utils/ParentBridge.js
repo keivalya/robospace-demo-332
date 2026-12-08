@@ -21,6 +21,17 @@ import { validateBlockProgram } from './blockProgram.js';
 import { freshEditorState } from './starterProgram.js';
 import { normalizeLabTarget } from './labTargetMarker.js';
 
+// 'environments': the simulator can place the loaded robot in a room (Environment
+// dropdown, Python load_environment). The room and robot persist through the
+// ordinary snapshot: the composed scene's files are inlined and robospace_env.json
+// beside them records which room and which robot.
+/** A pack's own pin. Most share MENAGERIE_COMMIT; a few newer robots pin later. */
+const packCommitOf = (robotPacks, id) => (typeof robotPacks.packCommit === 'function'
+  ? robotPacks.packCommit(id)
+  : robotPacks.MENAGERIE_COMMIT);
+
+const READY_CAPABILITIES = ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path', 'lab_ui', 'environments'];
+
 const PROTOCOL_VERSION = 1;
 const HELLO_TIMEOUT_MS = 1500;
 const DIRTY_DEBOUNCE_MS = 750;
@@ -164,6 +175,12 @@ export class ParentBridge {
     // { id, commit, sceneDir, paths }. `paths` is what keeps a snapshot small —
     // see serializeSnapshot.
     this.robotPack = null;
+    // Which pack was written into each Menagerie folder this session. main.js
+    // reloads an already-written robot straight from MEMFS without coming through
+    // here, so robotPack can name the previous robot; a snapshot of the current one
+    // must not reference that. MEMFS starts empty on every page load, so every
+    // folder a scene can come from is recorded here first.
+    this._packsByDir = new Map();
 
     // In-flight scene work. Both kinds must be single-flight, but they want opposite
     // treatment on collision — see _handleApplyScene and the LOAD_PROJECT case.
@@ -322,7 +339,7 @@ export class ParentBridge {
       this._fire(this._onConnectedCbs);
       this._send('READY', {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path', 'lab_ui'],
+        capabilities: READY_CAPABILITIES,
       });
       return;
     }
@@ -351,7 +368,7 @@ export class ParentBridge {
         if (nonce && data.payload?.bridgeNonce !== nonce) return;
         this._send('READY', {
           protocolVersion: PROTOCOL_VERSION,
-          capabilities: ['snapshot', 'thumbnail', 'sim_state', 'vla', 'editor_state', 'block_program', 'lab_target', 'lab_path', 'lab_ui'],
+          capabilities: READY_CAPABILITIES,
         });
         break;
       }
@@ -764,8 +781,11 @@ export class ParentBridge {
           files.push({ path: rel, encoding: isText ? 'utf8' : 'base64', content });
         });
       } else if (entryXmlPath.includes('/') && entryXmlPath !== 'universal_robots_ur5e/scene.xml') {
-        const packId = entryXmlPath.split('/')[0];
-        robotPack = this.robotPack || { id: packId, commit: 'main' };
+        const dir = entryXmlPath.split('/')[0];
+        const known = this._packsByDir.get(dir);
+        robotPack = known
+          ? { id: known.id, commit: known.commit }
+          : (this.robotPack?.sceneDir === dir ? this._packReference() : { id: dir, commit: 'main' });
       }
     }
 
@@ -815,14 +835,17 @@ export class ParentBridge {
     if (!snap || !snap.entryXmlPath) throw new Error('snapshot missing entryXmlPath');
 
     let sceneDir = snapshotSceneDir(snap.entryXmlPath);
-    const rawPackId = snap.robotPack?.id || (
+    // A Menagerie scene lives in its maker folder ("franka_emika_panda/scene.xml"),
+    // and that folder is NOT the pack id for the curated packs ("franka_panda").
+    // Deriving the directory from the pack id wrote Panda's files to
+    // /working/franka_panda and then compiled /working/franka_emika_panda/scene.xml.
+    const menagerieDir = (
       snap.entryXmlPath &&
       snap.entryXmlPath.includes('/') &&
       !snap.entryXmlPath.startsWith('custom_scenes/') &&
       snap.entryXmlPath !== 'universal_robots_ur5e/scene.xml'
-        ? snap.entryXmlPath.split('/')[0]
-        : null
-    );
+    ) ? snap.entryXmlPath.split('/')[0] : null;
+    const rawPackId = snap.robotPack?.id || menagerieDir;
 
     // snapshotSceneDir only guards the custom_scenes/ branch; it returns null for
     // everything else, and that is exactly the branch whose directory comes from
@@ -833,7 +856,7 @@ export class ParentBridge {
     const packId = rawPackId === null ? null : assertSafePackId(rawPackId);
 
     if (!sceneDir && packId) {
-      sceneDir = packId;
+      sceneDir = menagerieDir ? assertSafePackId(menagerieDir) : packId;
     }
 
     if (sceneDir) {
@@ -850,6 +873,9 @@ export class ParentBridge {
       if (isKnown) {
         let lastProgressAt = 0;
         const pack = await robotPacks.ensureRobotPack(demo.mujoco, packId, sceneDir, {
+          // A Menagerie scene needs the pack's own scene wrapper (floor, lights);
+          // a custom_scenes/ scene brings its own.
+          includeScene: !sceneDir.startsWith('custom_scenes/'),
           onProgress: (p) => {
             const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
             if (p.done !== p.total && now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
@@ -860,10 +886,11 @@ export class ParentBridge {
         homePose = pack.homePose;
         this.robotPack = {
           id: packId,
-          commit: robotPacks.MENAGERIE_COMMIT,
+          commit: packCommitOf(robotPacks, packId),
           sceneDir,
           paths: pack.paths,
         };
+        if (!sceneDir.startsWith('custom_scenes/')) this._packsByDir.set(sceneDir, this.robotPack);
       } else {
         const result = await this._fetchAndWriteMenagerieRobot(sceneDir, snap.entryXmlPath, (p) => {
           this._send('SCENE_PROGRESS', { projectId: this.projectId, phase: 'assets', ...p });
@@ -889,9 +916,15 @@ export class ParentBridge {
       ? resolveEntryXmlPath(snap.entryXmlPath, sceneDir)
       : snap.entryXmlPath;
 
-    this._ensureSceneOption(snap.sceneName || packId, entryXmlPath);
-    const sceneSelector = document.getElementById('scene-selector');
-    if (sceneSelector) sceneSelector.value = entryXmlPath;
+    // A composed environment is shown as its robot in the Robot picker and its room in
+    // the Environment picker (environmentUI.refresh does both after the reload), never
+    // as a "Custom: environment" entry.
+    const isEnvironment = /\/robospace_environment\.xml$/.test(entryXmlPath);
+    if (!isEnvironment) {
+      this._ensureSceneOption(snap.sceneName || packId, entryXmlPath);
+      const sceneSelector = document.getElementById('scene-selector');
+      if (sceneSelector) sceneSelector.value = entryXmlPath;
+    }
 
     this.suppressCameraReset = true;
     demo.playback = null;
@@ -900,6 +933,7 @@ export class ParentBridge {
     } finally {
       this.suppressCameraReset = false;
     }
+    demo.environments?.refresh();
 
     let restoredSim = false;
     if (snap.sim && demo.simulation) {
@@ -1001,8 +1035,10 @@ export class ParentBridge {
     }
 
 
-    // A fresh project is not backed by a robot pack until one is applied.
+    // A fresh project is not backed by a robot pack until one is applied, and has
+    // no room around its robot.
     this.robotPack = null;
+    this.demo.environments?.reset();
   }
 
   // ─── agent scene authoring ────────────────────────────────────────────
@@ -1106,7 +1142,7 @@ export class ParentBridge {
     this.robotPack = robotPack
       ? {
         id: robotPack,
-        commit: robotPacks.MENAGERIE_COMMIT,
+        commit: packCommitOf(robotPacks, robotPack),
         sceneDir: result.sceneDir,
         paths: result.packPaths,
       }
@@ -1215,21 +1251,29 @@ export class ParentBridge {
     let entryXmlPath = xml_path;
     let homePose = null;
 
-    const packId = robotId || makerDir;
+    // Every robot in the Robot picker is a commit-pinned pack, found by its Menagerie
+    // path. The payload carries no robotId, so using the maker folder as the pack
+    // id matched only robotstudio_so101 and sent Panda and Stretch through the
+    // unpinned crawler below — which now remains only for old snapshots.
+    const packId = robotPacks.packIdForMenageriePath?.(xml_path) || robotId || makerDir;
     if (Object.prototype.hasOwnProperty.call(robotPacks.ROBOT_MANIFESTS, packId)) {
       const pack = await robotPacks.ensureRobotPack(demo.mujoco, packId, makerDir, {
+        includeScene: true,
         onProgress: (p) => {
           this._send('SCENE_PROGRESS', { projectId: this.projectId, requestId, phase: 'assets', ...p });
         },
       });
       homePose = pack.homePose;
-      entryXmlPath = `${makerDir}/${pack.entry}`;
+      // Menagerie's own scene (floor, lights, the robot standing on it), not the
+      // bare robot file: SO-101's bare file has no floor, so it fell forever.
+      entryXmlPath = `${makerDir}/${pack.scene || pack.entry}`;
       this.robotPack = {
         id: packId,
-        commit: robotPacks.MENAGERIE_COMMIT,
+        commit: packCommitOf(robotPacks, packId),
         sceneDir: makerDir,
         paths: pack.paths,
       };
+      this._packsByDir.set(makerDir, this.robotPack);
     } else {
       const result = await this._fetchAndWriteMenagerieRobot(makerDir, xml_path, (p) => {
         this._send('SCENE_PROGRESS', { projectId: this.projectId, requestId, phase: 'assets', ...p });

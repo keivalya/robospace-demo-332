@@ -104,7 +104,7 @@ machine id instead of `displayName` and **never passed at all**.
   Failures are now collected and raised naming the files and the count.
 
 ## Still open
-- **Pack downloads triggered from the Scene dropdown show no progress** standalone,
+- **Pack downloads triggered from the Robot picker show no progress** standalone,
   because `ParentBridge._send` is a no-op with no parent (`:201-202`), while `sim-status`
   still reads "Simulation Ready". Mostly a standalone concern; the embedded editor does
   receive `SCENE_PROGRESS`.

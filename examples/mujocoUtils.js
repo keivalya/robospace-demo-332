@@ -343,6 +343,13 @@ function formatCompileFailure(printed, thrown) {
   // diagnostic — a caller (or a model) trying to act on it needs to know the
   // reason is genuinely unavailable, not just terse.
   const raw = thrown && thrown.message ? thrown.message : String(thrown ?? '');
+  // The official 3.14 build throws a real Error carrying MuJoCo's own text ("MuJoCo
+  // Error: Loading error: XML Error: plugin mujoco.pid not found"). That IS the
+  // reason; prefixing it with "did not report a reason" told the reader the opposite.
+  const reported = /\b(MuJoCo Error|XML Error|Loading error)\b/.exec(raw);
+  if (reported) {
+    return `MuJoCo rejected this model: ${raw.slice(reported.index).replace(/^(MuJoCo Error: )?(Loading error: )?/, '').trim()}`;
+  }
   const detail = raw && raw !== 'mjXError' ? ` (${raw})` : '';
   return 'MuJoCo rejected this model but did not report a reason' + detail +
     '. This is usually a structural problem: a geom size with the wrong number ' +
@@ -733,18 +740,28 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
         const gsx = model.geom_size[g * 3], gsy = model.geom_size[g * 3 + 1];
         const planeW = gsx > 0 ? gsx * 2 : 100;
         const planeH = gsy > 0 ? gsy * 2 : 100;
-        mesh = new THREE.Mesh(new THREE.PlaneGeometry(planeW, planeH), material);
-        mesh.rotateX( - Math.PI / 2 );
+        // Lay the quad in the plane's own XY (three's XZ) by rotating the
+        // geometry, not the mesh, so the mesh's quaternion is free to take the
+        // geom's orientation below like every other type. Rotating the mesh and
+        // then skipping geom_quat for planes drew every plane horizontal at the
+        // origin's heading — wrong as soon as a room is turned around a robot
+        // (environmentComposer.js rotates the whole room by the robot's yaw).
+        const planeGeometry = new THREE.PlaneGeometry(planeW, planeH);
+        planeGeometry.rotateX( - Math.PI / 2 );
+        mesh = new THREE.Mesh(planeGeometry, material);
       } else {
         mesh = new THREE.Mesh(geometry, material);
       }
 
-      mesh.castShadow = g == 0 ? false : true;
+      // Planes receive shadows but never cast them. This was `g == 0`, which
+      // assumed the floor is geom 0: in a composed environment it is not, and
+      // the robot's first geom never cast a shadow.
+      mesh.castShadow = type != 0;
       mesh.receiveShadow = type != 7;
       mesh.bodyID = b;
       bodies[b].add(mesh);
       getPosition  (model.geom_pos, g, mesh.position  );
-      if (type != 0) { getQuaternion(model.geom_quat, g, mesh.quaternion); }
+      getQuaternion(model.geom_quat, g, mesh.quaternion);
       if (type == 4) { mesh.scale.set(size[0], size[2], size[1]) } // Stretch the Ellipsoid
     }
 

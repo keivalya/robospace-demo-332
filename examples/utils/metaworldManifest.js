@@ -6,8 +6,10 @@
 // Why Meta-World is here at all: RoboSpace needs real physics in the browser, and
 // Meta-World's controller is a mocap body welded to the hand -- eight lines --
 // where LIBERO's is robosuite's 413-line OSC_POSE. See
-// vla_model/docs/metaworld.md and test/metaworld-parity.test.mjs, which shows
-// this build agreeing with native MuJoCo to 4.17e-7 over 300 physics steps.
+// vla_model/docs/metaworld.md and test/metaworld-parity.test.mjs, which measures
+// this build against the inference board: within 1.5e-4 after settling and a
+// ~2.6 mm offset while driving, all of it the 3.3.0 -> 3.14.0 version gap (the
+// legacy 3.3.2 build agreed to 4.17e-7).
 //
 // The file list is the transitive closure of <include> and <mesh file> for the
 // entry XML. Two resolution rules that are easy to get wrong and were checked
