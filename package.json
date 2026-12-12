@@ -52,6 +52,7 @@
     "test:browser:switch": "node tools/browser/switch-fuzz.mjs",
     "test:browser:replay": "node tools/browser/replay-state.mjs",
     "test:browser:overlays": "node tools/browser/overlays.mjs",
+    "test:browser:cameras": "node tools/browser/capture-cameras.mjs",
     "thumbnails": "node tools/thumbnails/build.mjs"
   },
   "repository": {

@@ -645,6 +645,13 @@ export class CameraViewer {
 
   _updateVirtualCamera(cam, simulation, model) {
     this._threeCamera.fov = cam.fovy || 75;
+    // lookAt() takes the camera's position from matrixWorld, which it refreshes only
+    // while matrixAutoUpdate is on. Every branch below turns it off at the end, so
+    // without this each capture was aimed from the previous capture's position: the
+    // front and gripper views, which the Panda policy loop alternates, were each aimed
+    // from the other camera (docs/rendering.md, "Synthetic cameras are aimed from the
+    // previous capture"). Changes policy images: measure on the board before merging.
+    this._threeCamera.matrixAutoUpdate = true;
 
     // The two synthetic views. Both were hardcoded to the Franka workbench --
     // overhead 1.25 m above (0.45, 0), front at (0.95, 0.65, 0) -- with no reference
