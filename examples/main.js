@@ -3,17 +3,23 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { DragStateManager } from './utils/DragStateManager.js';
 import { downloadExampleScenesFolder, loadSceneFromURL, compileModel, getPosition, getQuaternion, toMujocoPos, standardNormal } from './mujocoUtils.js';
-import { loadMujocoModule as load_mujoco } from './utils/mujocoModule.js';
+import { loadMujocoModule as load_mujoco, selectedImpl } from './utils/mujocoModule.js';
 import { LivePlotter } from './utils/LivePlotter.js';
 import { CameraViewer } from './utils/CameraViewer.js';
 import { ParentBridge } from './utils/ParentBridge.js';
 import { applyLabTargetMarker } from './utils/labTargetMarker.js';
 import { mujocoLogHooks } from './utils/mujocoLog.js';
 import { SimClock } from './utils/simClock.js';
+import { RealTimeMeter, stepFrame, advanceReplay, holdReplay, readoutText } from './utils/realTime.js';
+import { showReplayFrame, endPlayback } from './utils/motionRunner.js';
+import { finishSceneLoad, restoreSpawnState, recipeFor } from './utils/spawnState.js';
+import { stagePathFor } from './utils/stageScene.js';
+import { RenderProfiles } from './utils/renderProfile.js';
 import {
   emitAnalytics, attachAnalyticsSink, flushAnalytics, dropAnalyticsQueue,
-  browserLabel, classifyWasmError, wasmResourceTiming,
+  browserLabel, classifyWasmError, wasmResourceTiming, sceneLabel, megabytes,
 } from './utils/analytics.js';
+import { heapBytes, isOutOfMemory, outOfMemoryMessage } from './utils/wasmHeap.js';
 
 import { MENAGERIE_MODELS } from './utils/menagerieManifest.js';
 
@@ -57,12 +63,9 @@ const pickerItems = makePickerItems({
 });
 
 
-// Upper bound on physics steps in a single animation frame. The catch-up loop is
-// driven by wall clock, so with a small enough timestep one frame can ask for tens
-// of thousands of steps and the tab stops responding. 35 ms of sim time at the
-// default 2 ms timestep is ~18 steps, so this is ~50x headroom for fast machines
-// and a hard stop for pathological models. settle() caps itself the same way.
-const MAX_STEPS_PER_FRAME = 1000;
+// Steps per frame are bounded in realTime.js: MAX_FRAME_DEBT_MS of simulated time,
+// FRAME_STEP_BUDGET_MS of wall time and MAX_STEPS_PER_FRAME steps. settle() caps itself
+// the same way.
 
 // ─── bootstrap diagnostics ───────────────────────────────────────────────────
 // Everything below runs at module top level, so a single throw or a fetch that
@@ -294,7 +297,9 @@ export class RoboSpaceDemo {
     // Define Random State Variables
     this.params = { scene: initialScene, paused: false, help: false, ctrlnoiserate: 0.0, ctrlnoisestd: 0.0, keyframeNumber: 0 };
     this.mujoco_time = 0.0;     // wall-clock catch-up accumulator for render(); NOT sim time
+    this._loopSimSeconds = 0;   // simulated seconds the render loop itself has stepped, for the meter
     this.simClock = new SimClock();
+    this.realTime = new RealTimeMeter();   // simulated seconds per wall second, for the readout
     this.bodies = {}, this.lights = {};
     this.tmpVec = new THREE.Vector3();
     this.tmpQuat = new THREE.Quaternion();
@@ -306,8 +311,21 @@ export class RoboSpaceDemo {
     // Recorded qpos frames awaiting playback. A synchronous script steps the physics far
     // faster than real time and records as it goes; the render loop then plays the
     // recording back at wall-clock speed, which is what lets the whole motion API be
-    // await-free without the user losing sight of the motion.
+    // await-free without the user losing sight of the motion. Each frame carries its
+    // simulated time (frameTimes), and realTime.advanceReplay places the replay by it.
     this.playback = null;
+    // Home pose per scene path, so a reload by any route (E, Reload Env, re-picking a
+    // robot that is already downloaded) poses the robot the way its first load did.
+    // Registry robots have no <keyframe> left to do it (see spawnState.js).
+    this.homePoses = new Map();
+    // What Reset returns to: the posed, snapped and settled state the last load ended in.
+    this.spawnState = null;
+    // Why the simulation is paused: 'user' (the button, Space, a saved project) or
+    // 'fault' (render errors, NaN). A load lifts a fault pause and keeps a user's.
+    this.pausedBy = null;
+    // The last loads, for "Copy diagnostics": which route loaded what, and how it ended.
+    this.loadHistory = [];
+    this.mujocoImpl = selectedImpl();
     this._sceneReadyFlag = false;
     this._pythonReadyFlag = false;
     this.setupStatusIndicator();
@@ -347,6 +365,20 @@ export class RoboSpaceDemo {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap; // default THREE.PCFShadowMap
+    // Two render profiles (utils/renderProfile.js): "studio" on screen, "mujoco" for
+    // every camera capture a script or policy sees. ?render=mujoco puts the capture's
+    // materials and textures on screen for comparing; not its pixels (docs/rendering.md).
+    let screenProfile = 'studio';
+    try { if (new URLSearchParams(window.location.search).get('render') === 'mujoco') screenProfile = 'mujoco'; } catch (_) { /* no URL */ }
+    this.renderProfiles = new RenderProfiles(this, THREE, { screen: screenProfile });
+    // Image lighting is a nicety: if it fails, the screen keeps the plain lights and
+    // nothing else is affected, so neither path may reject.
+    import('three/addons/environments/RoomEnvironment.js')
+      .then(({ RoomEnvironment }) => this.renderProfiles.init(RoomEnvironment))
+      .catch((e) => {
+        console.warn('[robospace] image lighting unavailable:', e);
+        return this.renderProfiles.init(null).catch((e2) => console.warn('[robospace] render profile setup failed:', e2));
+      });
     this.renderer.setAnimationLoop(this.render.bind(this));
     this._startRenderWatchdog();
 
@@ -374,6 +406,7 @@ export class RoboSpaceDemo {
 
     this.livePlotter = new LivePlotter();
     this.cameraViewer = new CameraViewer(this.container);
+    this.cameraViewer.renderProfiles = this.renderProfiles;
 
     const camBtn = document.getElementById('camera-toggle-button');
     if (camBtn) this.cameraViewer.setToggleButton(camBtn);
@@ -404,6 +437,44 @@ export class RoboSpaceDemo {
     this.setSimStatus = setStatus;
     window.setSimStatus = setStatus;
     setStatus('loading');
+
+    // Shown only while the device cannot keep up. aria-hidden because the chip is a
+    // live region and this changes every second; the state it reports is pace, not an
+    // event worth interrupting a screen reader for.
+    if (el && !el.querySelector('.sim-rtf')) {
+      const rtf = document.createElement('span');
+      rtf.className = 'sim-rtf';
+      rtf.setAttribute('aria-hidden', 'true');
+      rtf.hidden = true;
+      rtf.title = 'This device cannot step the physics as fast as real time, so motion on '
+        + 'screen runs slower than it would on a faster machine. The physics is not '
+        + 'changed: every step is the same size, so results are the same, only slower.';
+      // The number and its suffix apart, so a phone-width bar can drop " real time".
+      const num = document.createElement('span');
+      const suffix = document.createElement('span');
+      suffix.className = 'sim-rtf-suffix';
+      suffix.textContent = ' real time';
+      rtf.append(num, suffix);
+      el.appendChild(rtf);
+      this._rtfEl = rtf;
+      this._rtfNum = num;
+    }
+  }
+
+  /** Feeds the real-time meter once per frame and keeps the readout in step with it. */
+  _sampleRealTime(timeMS, running) {
+    const meter = this.realTime;
+    if (!meter) return;
+    meter.sample(timeMS, this._loopSimSeconds, running);
+    if (!this._rtfEl) return;
+    // Compared with what is shown, not with the factor a frame ago: reset() on a reload
+    // nulls the factor outside this method, and a before/after test then never noticed,
+    // leaving the old scene's "0.50x" up (review E, 2026-12-11).
+    const text = readoutText(meter);
+    if (text === this._rtfShown) return;
+    this._rtfShown = text;
+    this._rtfEl.hidden = text === null;
+    if (text !== null) this._rtfNum.textContent = text;
   }
 
   _markReady(which) {
@@ -478,7 +549,11 @@ export class RoboSpaceDemo {
             if (typeof window.pythonOutput === 'function') {
               window.pythonOutput(`[RoboSpace] Loading scene from cache...`);
             }
-            await this.reloadScene(selectedXmlPath);
+            // A floorless entry (a gripper, a camera) was given a stage file with a floor
+            // and lights when it was first downloaded; reload that, not the bare model.
+            const stage = stagePathFor(selectedXmlPath);
+            const loadPath = stage && FS.analyzePath(`/working/${stage}`).exists ? stage : selectedXmlPath;
+            await this.reloadScene(loadPath, { route: 'picker_cached' });
             if (typeof window.pythonOutput === 'function') {
               window.pythonOutput(`✓ [RoboSpace] Loaded "${selectedText}" successfully.`);
             }
@@ -555,21 +630,12 @@ export class RoboSpaceDemo {
     // Pause / Play toggle
     const pauseButton = document.getElementById('pause-button');
     if (pauseButton) pauseButton.addEventListener('click', () => {
-      this.params.paused = !this.params.paused;
-      pauseButton.textContent = this.params.paused ? '▶' : '⏸';
-      pauseButton.classList.toggle('active', this.params.paused);
-      pauseButton.setAttribute('title', this.params.paused ? 'Play (Space)' : 'Pause (Space)');
+      this.setPaused(!this.params.paused, 'user');
     });
 
-    // Reset robot
+    // Reset: back to where the scene started, not to MuJoCo's qpos0 (see resetToSpawn).
     const resetBtn = document.getElementById('reset-button');
-    if (resetBtn) resetBtn.addEventListener('click', () => {
-      if (this.simulation) {
-        this.simulation.resetData();
-        this.simulation.forward();
-        this.simClock.reset(0);
-      }
-    });
+    if (resetBtn) resetBtn.addEventListener('click', () => this.resetToSpawn());
 
   }
 
@@ -613,7 +679,9 @@ export class RoboSpaceDemo {
         if (action === 'reset-code') {
           if (window.resetPythonScript) window.resetPythonScript();
         } else if (action === 'reload-env') {
-          try { await this.reloadScene(); } catch (err) { /* status handled in reloadScene */ }
+          try { await this.reloadScene(undefined, { route: 'menu_reload' }); } catch (err) { /* status handled in reloadScene */ }
+        } else if (action === 'copy-diagnostics') {
+          await this.copyDiagnostics();
         }
       });
     }
@@ -712,6 +780,49 @@ export class RoboSpaceDemo {
     }
   }
 
+  /**
+   * The only writer of params.paused. It used to be set directly in four places, and
+   * the two fault paths changed neither the button nor anything a load would undo:
+   * after a render fault the robot sat frozen (often mid-air, mid-replay) under a
+   * button still showing "playing", and the message promised that loading a scene
+   * would resume it, which nothing did.
+   *
+   * @param {boolean} paused
+   * @param {'user'|'fault'} [by]
+   */
+  setPaused(paused, by = 'user') {
+    const wasFault = this.pausedBy === 'fault';
+    this.params.paused = !!paused;
+    this.pausedBy = paused ? by : null;
+    // A fault set the status chip to "error"; Play after one means carrying on.
+    if (!paused && wasFault && this.simulation && this.setSimStatus) this.setSimStatus('ready');
+    const btn = document.getElementById('pause-button');
+    if (btn) {
+      btn.textContent = paused ? '▶' : '⏸';
+      btn.classList.toggle('active', !!paused);
+      btn.setAttribute('title', paused
+        ? (by === 'fault' ? 'Paused after an error. Press Play to resume (Space)' : 'Play (Space)')
+        : 'Pause (Space)');
+    }
+  }
+
+  /**
+   * Reset, from the button, R, Python reset() and the NaN tripwire: back to the spawn
+   * state the last load recorded (finishSceneLoad), with the clock at zero. MuJoCo's
+   * own reset goes to qpos0, which for a registry robot (its keyframe is stripped) is
+   * wherever the model file happens to put it: pal_tiago's base 0.96 m above the floor.
+   * That is still the fallback when there is no record for the live model.
+   */
+  resetToSpawn() {
+    if (!this.simulation) return false;
+    this.playback = null;
+    if (restoreSpawnState(this)) return true;
+    this.simulation.resetData();
+    this.simulation.forward();
+    this.simClock.reset(0);
+    return false;
+  }
+
   _onSceneLoaded() {
     // Update plotter labels from joint names
     if (this.livePlotter && this.model) {
@@ -737,6 +848,37 @@ export class RoboSpaceDemo {
       this.cameraViewer.onModelChanged(this.model, this.simulation);
     }
 
+    // New lights and materials: refit the shadows and apply the screen's profile.
+    try { this.renderProfiles?.onSceneLoaded(); } catch (e) { console.warn('[robospace] render profile:', e); }
+  }
+
+  /**
+   * How a load is finished (spawnState.finishSceneLoad).
+   *
+   * A caller that knows the robot passes homePose (null meaning "none"), and that is
+   * recorded for the scene path together with a fingerprint of the model, so a reload
+   * by a route that does not know (E, Reload Env, re-picking a downloaded robot)
+   * finishes the same way. A record made for a different model is ignored: two robots
+   * can share a path (Python's default scene, the two alternating room folders), and
+   * one's home pose written into the other drives the wrong joints.
+   *
+   * A scene someone wrote (custom_scenes/: uploads, load_scene) starts as written: no
+   * snap, because its first free body may be a ball rather than a robot, and no
+   * settle, so a drop or a pendulum release starts where its author put it.
+   */
+  _finishOptions(scene, opts = {}) {
+    const authored = typeof scene === 'string' && scene.startsWith('custom_scenes/');
+    if (opts.homePose !== undefined) {
+      return {
+        homePose: opts.homePose,
+        recordHomePose: true,
+        settle: opts.settle !== undefined ? opts.settle : (authored ? 0 : undefined),
+        snap: opts.snap !== undefined ? opts.snap : !authored,
+      };
+    }
+    const recipe = recipeFor(this, scene);
+    if (recipe) return { homePose: recipe.homePose, settle: recipe.settle, snap: recipe.snap };
+    return { homePose: null, settle: authored ? 0 : opts.settle, snap: !authored };
   }
 
   /**
@@ -748,12 +890,21 @@ export class RoboSpaceDemo {
    *   job that read it at run time would load whatever the last writer set — and
    *   then resolve successfully, leaving the caller believing its own scene loaded.
    */
-  async reloadScene(sceneOverride) {
+  async reloadScene(sceneOverride, opts = {}) {
     const scene = sceneOverride ?? this.params.scene;
+    // How the load ends (spawnState.finishSceneLoad, options from _finishOptions). A
+    // caller that finishes the load itself passes finish: false: sceneWriter and the
+    // environment loader do, because they pose, check and settle in their own order.
+    const finish = opts.finish !== false;
+    // Which path asked for this load (picker, key_e, snapshot, environment, ...). Every
+    // switching bug so far was specific to one route, so it goes into the diagnostics
+    // and the analytics event.
+    const route = opts.route || 'other';
     this.clearError();
     if (this.setSimStatus) this.setSimStatus('loading');
 
     const nextPromise = this._loadQueue.then(async () => {
+      const started = performance.now();
       try {
         [this.model, this.state, this.simulation, this.bodies, this.lights] =
           await loadSceneFromURL(this.mujoco, scene, this);
@@ -762,20 +913,84 @@ export class RoboSpaceDemo {
         this._renderFaults = 0;       // a good scene earns a clean slate
         this.simClock.reset(0);       // a new model means a new clock
         this.mujoco_time = 0;
+        this.realTime?.reset();       // and says nothing yet about how fast it steps
+        // A recording made against the old model must never replay into this one: its
+        // frames are the old nq long, so the replay either throws (three of those and
+        // rendering pauses) or writes a partial pose and freezes the robot mid-air.
+        this.playback = null;
+        this.spawnState = null;
+        // A drag holds a body index into the old model; in the new one that index is
+        // a different body or none at all.
+        if (typeof this.dragStateManager?.end === 'function') this.dragStateManager.end();
         this._releaseFrameWaiters();
       } catch (error) {
-        this.showError(`Failed to load scene "${scene}": ${this.formatError(error)}`);
+        // A full heap is the one load failure a user can fix themselves (reload the
+        // page), and its raw text ("Cannot enlarge memory, requested 2162364416
+        // bytes") says nothing about that.
+        if (isOutOfMemory(error)) {
+          // Embedded in the editor, reloading this frame alone would come back on the
+          // default robot: the editor sends the project once, when it mounts, and its
+          // autosave would then save that default over the project. So there the
+          // message asks for the whole tab to be reloaded and offers no button.
+          const embedded = window.parent !== window;
+          this.showError(
+            embedded ? `${outOfMemoryMessage(this.model)} Reload this browser tab to free it; your saved project opens again.` : outOfMemoryMessage(this.model),
+            embedded ? null : {
+              label: 'Reload page',
+              title: 'Reload the simulator to free its memory',
+              onClick: () => {
+                if (window.confirm('Reload the simulator to free memory? Anything not saved will be lost.')) window.location.reload();
+              },
+            });
+        } else {
+          this.showError(`Failed to load scene "${scene}": ${this.formatError(error)}`);
+        }
         if (this.setSimStatus) this.setSimStatus('error');
+        this._recordLoad({ scene, route, ok: false, ms: Math.round(performance.now() - started), error: String(error?.message || error).slice(0, 200) });
+        emitAnalytics('scene_load_failed', {
+          scene: sceneLabel(scene),
+          route,
+          error_code: error?.code || (isOutOfMemory(error) ? 'OUT_OF_MEMORY' : 'LOAD_FAILED'),
+          heap_mb: megabytes(heapBytes(this.model)),
+          _message: String(error?.message || error).slice(0, 500),
+        });
         throw error;
       }
 
       this._onSceneLoaded();
+      let spawn = null;
+      if (finish) {
+        try {
+          // Decided here, inside the queue, not when the call was made: a reload (E)
+          // queued behind a robot pick must see the record that pick leaves.
+          spawn = finishSceneLoad(this, this._finishOptions(scene, opts));
+        } catch (e) {
+          // A scene that loads but cannot be posed or settled is still worth showing.
+          console.warn('[robospace] finishing the scene load failed:', e);
+        }
+      }
       this.environments?.refresh();
+      this._recordLoad({
+        scene, route, ok: true, ms: Math.round(performance.now() - started),
+        posed: spawn ? spawn.posed : null, snapped: spawn?.snapped ? spawn.snapped.moved : 0,
+        unstable: !!spawn?.settled?.unstable, finished: finish,
+      });
+      emitAnalytics('scene_load_completed', {
+        scene: sceneLabel(scene),
+        route,
+        ms: Math.round(performance.now() - started),
+        heap_mb: megabytes(heapBytes(this.model)),
+        posed: spawn ? (spawn.posed ? 1 : 0) : -1,
+        snapped_mm: spawn?.snapped ? Math.round(spawn.snapped.moved * 1000) : 0,
+        unstable: spawn?.settled?.unstable ? 1 : 0,
+      });
 
       // Camera reset — skipped when the parent bridge is restoring a saved camera
       if (!this.parentBridge?.suppressCameraReset) {
-        this.camera.position.set(2.0, 1.7, 1.7);
-        this.controls.target.set(0, 0.7, 0);
+        if (!this._frameSmallModel()) {
+          this.camera.position.set(2.0, 1.7, 1.7);
+          this.controls.target.set(0, 0.7, 0);
+        }
         this.controls.update();
       }
 
@@ -784,6 +999,33 @@ export class RoboSpaceDemo {
 
     this._loadQueue = nextPromise.catch(() => {});
     await nextPromise;
+  }
+
+  /** "Copy diagnostics": everything a bug report needs, to the clipboard and console. */
+  async copyDiagnostics() {
+    let text = '';
+    try {
+      const { buildDiagnostics, formatHealth } = await import(versioned('./utils/sceneHealth.js'));
+      const diag = buildDiagnostics(this);
+      text = JSON.stringify(diag, null, 2);
+      for (const line of formatHealth(diag.health)) window.pythonOutput?.(line);
+    } catch (e) {
+      window.pythonOutput?.(`Could not build diagnostics: ${e?.message || e}`);
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      window.pythonOutput?.('Diagnostics copied to the clipboard. Paste them into your bug report.');
+    } catch (_) {
+      // Clipboard access needs focus and permission; the console always works.
+      console.log(text);
+      window.pythonOutput?.('Could not reach the clipboard; the diagnostics are in the browser console.');
+    }
+  }
+
+  _recordLoad(entry) {
+    this.loadHistory.push({ at: new Date().toISOString(), ...entry });
+    if (this.loadHistory.length > 20) this.loadHistory.shift();
   }
 
   setLabTarget(spec) {
@@ -808,6 +1050,9 @@ export class RoboSpaceDemo {
           await loadSceneFromURL(mujoco, initialScene, this);
         this.clearError();
         this._onSceneLoaded();
+        try { finishSceneLoad(this, { settle: {} }); } catch (e) {
+          console.warn('[robospace] finishing the first scene load failed:', e);
+        }
         this._markReady('scene');
       } catch (error) {
         this.showError(`Failed to initialize scene "${initialScene}": ${this.formatError(error)}`);
@@ -831,7 +1076,35 @@ export class RoboSpaceDemo {
     }
   }
 
-  showError(message) {
+  /**
+   * Points the camera at a small model (a gripper, a camera, a hand, flybody), which the
+   * fixed default view shows as a speck: MuJoCo's own statistic (its <statistic>
+   * element when the scene has one, which Menagerie uses as a framing hint, else what
+   * the compiler measured). Larger scenes keep the familiar default view. Returns
+   * whether it framed anything.
+   */
+  _frameSmallModel() {
+    let center = null;
+    let extent = 0;
+    try {
+      const st = this.model?.stat;
+      center = st ? Array.from(st.center) : null;
+      extent = st ? Number(st.extent) : 0;
+    } catch (_) { return false; }        // the legacy build has no stat
+    if (!center || center.length !== 3 || !center.every(Number.isFinite) || !(extent > 0) || extent >= 0.5) return false;
+    // The default view's direction, at a distance that fits the model.
+    const dir = new THREE.Vector3(2.0, 1.0, 1.7).normalize();
+    const target = new THREE.Vector3(center[0], center[2], -center[1]);   // MuJoCo Z-up -> three Y-up
+    this.controls.target.copy(target);
+    this.camera.position.copy(target).addScaledVector(dir, Math.max(0.2, extent * 2.5));
+    return true;
+  }
+
+  /**
+   * @param {string} message  shown as text, never as markup
+   * @param {{label: string, title?: string, onClick: Function}} [action] an optional button
+   */
+  showError(message, action = null) {
     const errorLog = document.getElementById('error-log');
     if (!errorLog) return;
 
@@ -850,6 +1123,15 @@ export class RoboSpaceDemo {
     body.className = 'error-text';   // white-space: pre-wrap, so multi-line diagnostics keep their shape
     body.textContent = message;
     entry.append(stamp, document.createTextNode(' '), body);
+    if (action?.label && typeof action.onClick === 'function') {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'error-action';
+      button.textContent = action.label;
+      if (action.title) button.title = action.title;
+      button.addEventListener('click', () => action.onClick());
+      entry.append(document.createTextNode(' '), button);
+    }
 
     errorLog.appendChild(entry);
     errorLog.scrollTop = errorLog.scrollHeight;
@@ -888,7 +1170,7 @@ export class RoboSpaceDemo {
         document.getElementById('reset-button')?.click();
         break;
       case 'e': case 'E':
-        this.reloadScene().catch(() => { /* status handled in reloadScene */ });
+        this.reloadScene(undefined, { route: 'key_e' }).catch(() => { /* status handled in reloadScene */ });
         break;
     }
   }
@@ -916,6 +1198,7 @@ export class RoboSpaceDemo {
    */
   render(timeMS) {
     try {
+      this.renderProfiles?.tick();
       this._renderFrame(timeMS);
       this._frameCount++;
     } catch (err) {
@@ -981,9 +1264,11 @@ export class RoboSpaceDemo {
       setTimeout(() => { throw err; });     // reaches window.onerror without unwinding rAF
     }
     if (this._renderFaults >= 3 && !this.params.paused) {
-      this.params.paused = true;
+      this.setPaused(true, 'fault');
+      this.playback = null;          // the usual cause: a recording that no longer fits
       if (this.setSimStatus) this.setSimStatus('error');
-      this.showError('Rendering paused after repeated errors. Load a scene to resume.');
+      this.showError('Rendering paused after repeated errors. Press Play to resume, or load a scene.');
+      emitAnalytics('sim_fault', { kind: 'render', scene: sceneLabel(this.params.scene) });
     }
   }
 
@@ -1007,12 +1292,17 @@ export class RoboSpaceDemo {
   _checkFinite() {
     if (!this.simulation || Number.isFinite(this.simulation.qpos[0])) return;
     console.error('[robospace] simulation state went non-finite; pausing and resetting');
-    this.params.paused = true;
+    this.setPaused(true, 'fault');
     try {
-      this.simulation.resetData();
-      this.simulation.forward();
-      this.simClock.reset(0);
-    } catch (_) { /* best effort */ }
+      if (!this.resetToSpawn()) { /* resetToSpawn fell back to MuJoCo's reset */ }
+    } catch (_) {
+      try {
+        this.simulation.resetData();
+        this.simulation.forward();
+        this.simClock.reset(0);
+      } catch (__) { /* best effort */ }
+    }
+    emitAnalytics('sim_fault', { kind: 'nan', scene: sceneLabel(this.params.scene) });
     if (this.setSimStatus) this.setSimStatus('error');
     this.showError('The simulation became numerically unstable (NaN) and has been paused and reset. '
       + 'This usually means interpenetrating geometry or an extreme applied force.');
@@ -1025,6 +1315,7 @@ export class RoboSpaceDemo {
     // loadSceneFromURL frees the old simulation before it compiles the new one.
     // Keep drawing so the camera still orbits; the error panel carries the reason.
     if (!this.model || !this.simulation) {
+      this._sampleRealTime(timeMS, false);
       this.renderer.render(this.scene, this.camera);
       return;
     }
@@ -1033,25 +1324,19 @@ export class RoboSpaceDemo {
     // already advanced the physics to its end state; replaying the frames it recorded is
     // how the user sees the motion that got there. Stepping as well would race it.
     if (!this.params["paused"] && this.playback) {
-      const { frames } = this.playback;
-      const q = frames[this.playback.index++];
-      if (q) {
-        this.simulation.qpos.set(q);
-        this.simulation.qvel.fill(0);      // a replay is kinematic, not re-simulated
-        this.simulation.forward();
-      }
-      if (this.playback.index >= frames.length) {
-        // Restore the true dynamic state the script actually left behind, so anything
-        // read after playback matches what the script computed.
-        const final = this.playback.finalState;
-        if (final) {
-          this.simulation.qpos.set(final.qpos);
-          this.simulation.qvel.set(final.qvel);
-          this.simulation.forward();
-        }
-        this.playback = null;
-        this.mujoco_time = 0;              // force one resync rather than a catch-up burst
-      }
+      // Placed by simulated time, not one recorded frame per rendered frame: that ran
+      // at 2x on a 120 Hz display and crawled on a slow one.
+      const { frame: q, done } = advanceReplay(this.playback, timeMS);
+      // Kinematic, not re-simulated: the pose with qvel zeroed. The first write keeps the
+      // true state aside (motionRunner.js says who owns the live state during a replay).
+      if (q) showReplayFrame(this, q);
+      // Restore the true dynamic state the script actually left behind, so anything read
+      // after playback matches what the script computed.
+      if (done) endPlayback(this);
+      // Replay frames are not debt either: whatever ends the replay (its last frame,
+      // skip_playback, a Reset), the next stepping frame resyncs instead of bursting.
+      this.mujoco_time = 0;
+      this._sampleRealTime(timeMS, false);
       this._syncTransforms();
       this.renderer.render(this.scene, this.camera);
       if (this.cameraViewer) {
@@ -1068,9 +1353,11 @@ export class RoboSpaceDemo {
         // forever and hang the tab rather than failing.
         throw new Error(`Refusing to step: model timestep is ${timestep}.`);
       }
-      if (timeMS - this.mujoco_time > 35.0) { this.mujoco_time = timeMS; }
-      let budget = MAX_STEPS_PER_FRAME;
-      while (this.mujoco_time < timeMS && budget-- > 0) {
+      // A late frame catches up at most MAX_FRAME_DEBT_MS of simulated time, and spends
+      // at most FRAME_STEP_BUDGET_MS of wall time doing it (realTime.stepFrame). This
+      // used to drop the whole debt whenever a frame was over 35 ms late, which on any
+      // device under ~28 fps meant no frame ever stepped and the physics silently stopped.
+      const stepOnce = () => {
 
         // Jitter the control state with gaussian random noise
         if (this.params["ctrlnoisestd"] > 0.0) {
@@ -1111,12 +1398,20 @@ export class RoboSpaceDemo {
         if (this.livePlotter) {
           this.livePlotter.sample(Array.from(this.simulation.qpos).slice(0, 8));
         }
-
-        this.mujoco_time += timestep * 1000.0;
-      }
+      };
+      const stepped = stepFrame(this.mujoco_time, timeMS, timestep * 1000.0, stepOnce);
+      this.mujoco_time = stepped.mujocoTime;
+      // The meter counts only what this loop stepped: Python's step() and run() advance
+      // the clock too, and a Reset sends it back, and neither says how fast the loop runs.
+      this._loopSimSeconds += stepped.steps * timestep;
       if ((this._frameCount & 63) === 0) this._checkFinite();
+      this._sampleRealTime(timeMS, true);
 
     } else if (this.params["paused"]) {
+      this._sampleRealTime(timeMS, false);
+      holdReplay(this.playback);       // a pause is not replay time
+      // Nor is it debt: Play resyncs rather than stepping 100 ms at once.
+      this.mujoco_time = 0;
       this.dragStateManager.update(); // Update the world-space force origin
       const b = this._validDragBody();
       if (b > 0) {
@@ -1268,6 +1563,13 @@ bootDone = true;
 setStage('ready');
 console.log('[robospace] ready');
 
+// ?debug=scene: the scene health report (utils/sceneHealth.js) in a corner, live.
+try {
+  if (new URLSearchParams(location.search).get('debug') === 'scene') {
+    import(versioned('./utils/sceneHealth.js')).then(({ mountHealthOverlay }) => mountHealthOverlay(demo));
+  }
+} catch (_) { /* a debug aid must never break the page */ }
+
 // Dev/QA entry point:  await robospaceLoadRobot('stretch_3')
 //
 // Fetches a robot from mujoco_menagerie and stands it on a checkered floor. It
@@ -1296,6 +1598,7 @@ const say = (text, level = 'log') => {
 window.robospaceLoadRobot = async (packId = 'franka_panda') => {
   const { writeGeneratedScene, defaultRobotScene } = await import(versioned('./utils/sceneWriter.js'));
   const { ROBOT_MANIFESTS } = await import(versioned('./utils/robotPacks.js'));
+  const { packMarkerFile } = await import(versioned('./utils/environmentUI.js'));
 
   // Own-property lookup, matching ensureRobotPack: a bare index resolves
   // "__proto__" to a truthy object that slips past this guard and then fails
@@ -1315,7 +1618,12 @@ window.robospaceLoadRobot = async (packId = 'franka_panda') => {
     const result = await writeGeneratedScene(demo, {
       sceneName: `${packId}_dev`,
       robotPack: packId,
-      files: [{ path: 'scene.xml', content: defaultRobotScene(manifest.entry, `${packId} dev scene`) }],
+      files: [
+        { path: 'scene.xml', content: defaultRobotScene(manifest.entry, `${packId} dev scene`) },
+        // Tells the Environment picker this scene is the library robot alone, so
+        // load_environment() can place it in a room (environmentUI.describeScene).
+        packMarkerFile(packId),
+      ],
       onProgress: ({ done, total, bytes, totalBytes }) => {
         if (bytes - lastLogged < totalBytes / 5 && done !== total) return;
         lastLogged = bytes;

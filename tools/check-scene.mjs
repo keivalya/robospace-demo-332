@@ -96,6 +96,10 @@ try {
     sceneName: 'check',
     robotPack: needsFetch ? robot.id : null,
     files: [{ path: 'scene.xml', content: xml }],
+    // Settled whether the robot was fetched or copied: the stability check below
+    // judges the settled scene. (Without a robotPack, writeGeneratedScene would
+    // otherwise leave the scene as written.)
+    settle: {},
     onProgress: ({ done, total, bytes, totalBytes }) => {
       if (done === total || done % 25 === 0) {
         process.stdout.write(`\r  fetching ${robot.id}: ${done}/${total} files, ${(bytes / 1048576).toFixed(1)}/${(totalBytes / 1048576).toFixed(1)} MB`);

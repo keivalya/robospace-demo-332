@@ -8,9 +8,8 @@
 // mjLROpt::timestep are), so MuJoCo's own clock is unreachable. What Python's
 // get_time() returned instead was `demo.mujoco_time / 1000`, and mujoco_time is not
 // simulation time at all — it is a wall-clock catch-up accumulator that render()
-// resyncs to the requestAnimationFrame timestamp:
-//
-//     if (timeMS - this.mujoco_time > 35.0) { this.mujoco_time = timeMS; }
+// resyncs to the requestAnimationFrame timestamp (realTime.catchUpFrom; until
+// 2026-12-11 the rule was `if (timeMS - this.mujoco_time > 35.0) this.mujoco_time = timeMS`).
 //
 // So get_time() reported roughly *seconds since page load*, never reset with reset(),
 // froze while paused and then jumped by the pause duration, and jumped again on every

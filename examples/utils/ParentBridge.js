@@ -20,6 +20,8 @@ import { fetchBytesWithRetry } from './fetchRetry.js';
 import { validateBlockProgram } from './blockProgram.js';
 import { freshEditorState } from './starterProgram.js';
 import { normalizeLabTarget } from './labTargetMarker.js';
+import { entryForStagePath } from './stageScene.js';
+import { trueState } from './motionRunner.js';
 
 // 'environments': the simulator can place the loaded robot in a room (Environment
 // dropdown, Python load_environment). The room and robot persist through the
@@ -181,6 +183,10 @@ export class ParentBridge {
     // must not reference that. MEMFS starts empty on every page load, so every
     // folder a scene can come from is recorded here first.
     this._packsByDir = new Map();
+    // The same, by Menagerie path. A maker folder can hold two packs (Panda's arm and
+    // its gripper are both franka_emika_panda/), so the folder alone can name the
+    // wrong one; a save looks here first.
+    this._packsByPath = new Map();
 
     // In-flight scene work. Both kinds must be single-flight, but they want opposite
     // treatment on collision — see _handleApplyScene and the LOAD_PROJECT case.
@@ -651,12 +657,12 @@ export class ParentBridge {
       return out;
     };
 
-    // Synchronous motion queues kinematic replay frames while storing the true
-    // post-script state in playback.finalState. Sample the trajectory (up to 64
-    // evenly spaced frames) and the exact final pose, then restore sim.qpos so
-    // ongoing replay is untouched.
+    // Synchronous motion queues kinematic replay frames; the true post-script state is
+    // live until the replay draws one, then kept in playback.finalState (trueState, in
+    // motionRunner.js). Sample the trajectory (up to 64 evenly spaced frames) and the
+    // exact final pose, then restore sim.qpos so ongoing replay is untouched.
     const playback = this.demo?.playback;
-    const finalQpos = playback?.finalState?.qpos;
+    const finalQpos = playback ? trueState(this.demo)?.qpos : null;
     const frames = Array.isArray(playback?.frames) ? playback.frames : null;
     const canRestoreQpos = Boolean(sim.qpos && typeof sim.qpos.set === 'function');
     let savedQpos = null;
@@ -782,7 +788,7 @@ export class ParentBridge {
         });
       } else if (entryXmlPath.includes('/') && entryXmlPath !== 'universal_robots_ur5e/scene.xml') {
         const dir = entryXmlPath.split('/')[0];
-        const known = this._packsByDir.get(dir);
+        const known = this._packsByPath.get(entryForStagePath(entryXmlPath) || entryXmlPath) || this._packsByDir.get(dir);
         robotPack = known
           ? { id: known.id, commit: known.commit }
           : (this.robotPack?.sceneDir === dir ? this._packReference() : { id: dir, commit: 'main' });
@@ -812,7 +818,9 @@ export class ParentBridge {
       },
       sim: this._serializeSim(),
       ui: {
-        paused: !!demo.params.paused,
+        // A pause a fault imposed is not the user's choice, and is lifted by the next
+        // load; saving it would reopen the project frozen.
+        paused: !!demo.params.paused && demo.pausedBy !== 'fault',
         splitRatio,
       },
     };
@@ -912,24 +920,65 @@ export class ParentBridge {
       }
     }
 
-    const entryXmlPath = (sceneDir && sceneDir.startsWith('custom_scenes/'))
+    let entryXmlPath = (sceneDir && sceneDir.startsWith('custom_scenes/'))
       ? resolveEntryXmlPath(snap.entryXmlPath, sceneDir)
       : snap.entryXmlPath;
+
+    // A floorless entry saved on its stage: the stage is generated, not part of the
+    // pack, so it is written again here. A save made before stages existed names the
+    // bare entry, and gets one too. The Robot picker shows the entry itself.
+    const stagedEntry = entryForStagePath(entryXmlPath);
+    let stageFor = stagedEntry;
+    if (!stageFor && this.robotPack && packId && !(sceneDir || '').startsWith('custom_scenes/')) {
+      const { robotPacks } = await this._agentModules();
+      if (robotPacks.ROBOT_MANIFESTS?.[packId]?.entryIsScene) stageFor = entryXmlPath;
+    }
+    let pickerValue = entryXmlPath;
+    if (stageFor) {
+      pickerValue = stageFor;
+      let stage = null;
+      try {
+        const { sceneWriter } = await this._agentModules();
+        stage = sceneWriter.writeStageScene(demo, stageFor, homePose);
+      } catch (err) {
+        console.warn('[RoboSpace] could not rebuild the stage, loading the bare model:', err);
+      }
+      entryXmlPath = stage || stageFor;
+    }
+    if (this.robotPack && !sceneDir?.startsWith('custom_scenes/')) this._packsByPath.set(pickerValue, this.robotPack);
 
     // A composed environment is shown as its robot in the Robot picker and its room in
     // the Environment picker (environmentUI.refresh does both after the reload), never
     // as a "Custom: environment" entry.
     const isEnvironment = /\/robospace_environment\.xml$/.test(entryXmlPath);
     if (!isEnvironment) {
-      this._ensureSceneOption(snap.sceneName || packId, entryXmlPath);
+      this._ensureSceneOption(snap.sceneName || packId, pickerValue);
       const sceneSelector = document.getElementById('scene-selector');
-      if (sceneSelector) sceneSelector.value = entryXmlPath;
+      if (sceneSelector) sceneSelector.value = pickerValue;
     }
+
+    // How the load is finished (main.js _finishOptions), said explicitly rather than
+    // left to the record kept for this path: two robots can share a path (the room
+    // folders alternate), and the record may be the other one's.
+    //   a room: fitted to its robot already, so settled but never snapped
+    //   a library robot (a pack, a Menagerie pick, or a generated scene with a pack)
+    //     leads the scene: posed, snapped if it floats, settled
+    //   someone's own scene (an upload, load_scene without a robot): as written
+    const authored = (sceneDir || '').startsWith('custom_scenes/');
+    const robotLeads = isEnvironment || !!this.robotPack || !authored;
+    const finishOpts = {
+      homePose: homePose || null,
+      route: 'snapshot',
+      snap: robotLeads && !isEnvironment,
+      settle: robotLeads ? {} : 0,
+    };
 
     this.suppressCameraReset = true;
     demo.playback = null;
     try {
-      await demo.reloadScene(entryXmlPath);
+      // Finished with the pack's home pose, so the spawn Reset returns to is the
+      // robot at home even when the saved state below then puts it somewhere else.
+      await demo.reloadScene(entryXmlPath, finishOpts);
     } finally {
       this.suppressCameraReset = false;
     }
@@ -938,13 +987,26 @@ export class ParentBridge {
     let restoredSim = false;
     if (snap.sim && demo.simulation) {
       try {
-        if (snap.sim.qpos) demo.simulation.qpos.set(snap.sim.qpos);
-        if (snap.sim.qvel) demo.simulation.qvel.set(snap.sim.qvel);
-        if (snap.sim.ctrl) demo.simulation.ctrl.set(snap.sim.ctrl);
-        demo.simulation.forward();
+        // Every length must match before anything is written. TypedArray.set throws
+        // only for a longer array: a shorter one (a pack bump that removed a joint)
+        // writes a prefix silently, which shifts every later slot, props' quaternions
+        // included. A partial write (qpos fitted, ctrl did not: a pack bump changed nu)
+        // would leave a pose that is half saved and half not. Back to the spawn instead.
+        const sim = demo.simulation;
+        for (const k of ['qpos', 'qvel', 'ctrl']) {
+          const v = snap.sim[k];
+          if (v && v.length !== sim[k].length) {
+            throw new Error(`saved ${k} has ${v.length} values, the model has ${sim[k].length}`);
+          }
+        }
+        if (snap.sim.qpos) sim.qpos.set(snap.sim.qpos);
+        if (snap.sim.qvel) sim.qvel.set(snap.sim.qvel);
+        if (snap.sim.ctrl) sim.ctrl.set(snap.sim.ctrl);
+        sim.forward();
         restoredSim = true;
       } catch (e) {
         console.warn('[ParentBridge] failed to restore sim state (size mismatch?):', e);
+        if (typeof demo.resetToSpawn === 'function') demo.resetToSpawn();
       }
     }
 
@@ -953,10 +1015,8 @@ export class ParentBridge {
     // robotPacks strips the <keyframe> that used to carry it (it aborts
     // mj_makeData once a scene adds any joint), so without one of the two the
     // robot spawns at qpos0 with its arm out and visibly sags.
-    if (!restoredSim && homePose) {
-      const { sceneWriter } = await this._agentModules();
-      sceneWriter.applyHomePose(demo, homePose);
-    }
+    // (Without a saved state the load above already posed it: reloadScene finishes
+    // every load with the home pose.)
 
     if (snap.camera && demo.camera && demo.controls) {
       if (snap.camera.position && snap.camera.position.length === 3) {
@@ -976,7 +1036,10 @@ export class ParentBridge {
     }
 
     if (snap.ui) {
-      if (typeof snap.ui.paused === 'boolean') demo.params.paused = snap.ui.paused;
+      if (typeof snap.ui.paused === 'boolean') {
+        if (typeof demo.setPaused === 'function') demo.setPaused(snap.ui.paused, 'user');
+        else demo.params.paused = snap.ui.paused;
+      }
       if (typeof snap.ui.splitRatio === 'number') {
         try { localStorage.setItem('robospace_split_ratio', snap.ui.splitRatio.toFixed(4)); } catch (_) {}
       }
@@ -1021,7 +1084,7 @@ export class ParentBridge {
     this._ensureSceneOption('Universal Robots UR5e', defaultScene);
 
     this.suppressCameraReset = false;
-    await this.demo.reloadScene();
+    await this.demo.reloadScene(undefined, { route: 'new_project' });
 
     // A new project always starts small, including when Python is still booting.
     const editor = freshEditorState();
@@ -1274,6 +1337,7 @@ export class ParentBridge {
         paths: pack.paths,
       };
       this._packsByDir.set(makerDir, this.robotPack);
+      this._packsByPath.set(entryXmlPath, this.robotPack);
     } else {
       const result = await this._fetchAndWriteMenagerieRobot(makerDir, xml_path, (p) => {
         this._send('SCENE_PROGRESS', { projectId: this.projectId, requestId, phase: 'assets', ...p });
@@ -1290,14 +1354,25 @@ export class ParentBridge {
     const sceneSelector = document.getElementById('scene-selector');
     if (sceneSelector) sceneSelector.value = entryXmlPath;
 
-    this.suppressCameraReset = false;
-    await demo.reloadScene(entryXmlPath);
-    if (typeof window.pythonOutput === 'function') {
-      window.pythonOutput(`✓ [RoboSpace] Loaded robot "${name || makerDir}" successfully.`);
+    // Three entries are a bare model with no floor or light (two grippers and a
+    // camera). They load on a generated stage beside the model; the picker keeps
+    // showing the entry (stageScene.js).
+    let loadPath = entryXmlPath;
+    if (this.robotPack && robotPacks.ROBOT_MANIFESTS[packId]?.entryIsScene) {
+      try {
+        loadPath = sceneWriter.writeStageScene(demo, entryXmlPath, homePose) || entryXmlPath;
+      } catch (err) {
+        console.warn('[RoboSpace] could not build a stage, loading the bare model:', err);
+      }
     }
 
-    if (homePose) {
-      sceneWriter.applyHomePose(demo, homePose);
+    this.suppressCameraReset = false;
+    // The home pose goes in with the load, which records it for this scene path so a
+    // later reload by any route (E, re-picking the robot) poses it too, then snaps,
+    // settles and records the spawn Reset returns to (spawnState.finishSceneLoad).
+    await demo.reloadScene(loadPath, { homePose: homePose || null, route: 'robot_picker' });
+    if (typeof window.pythonOutput === 'function') {
+      window.pythonOutput(`✓ [RoboSpace] Loaded robot "${name || makerDir}" successfully.`);
     }
 
     // Only if the editor still holds untouched starter content. This used to be
@@ -1313,7 +1388,7 @@ export class ParentBridge {
 
     return {
       projectId: this.projectId,
-      entryXmlPath,
+      entryXmlPath: loadPath,
       name: name || makerDir,
       modelStats: await this._currentModelStats(),
     };

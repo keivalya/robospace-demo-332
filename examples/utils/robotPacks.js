@@ -260,6 +260,54 @@ export function extractAndStripKeyframes(xml) {
   return { xml: stripped, homePose };
 }
 
+/**
+ * Which file's keyframe is the pack's home pose. `poses` maps each XML path to the
+ * pose extractAndStripKeyframes captured from it, `includes` maps each path to the
+ * files it <include>s, in document order. `fallback` is the pose the manifest lifted
+ * from Menagerie's scene wrapper (sceneSettings.homePose), used only when no robot file
+ * carries one.
+ *
+ * The entry's own keyframe wins, else the first one met walking the entry's includes
+ * depth-first, in order: the file whose <key> MuJoCo would number 0. Only files the
+ * entry actually reaches count, so a variant file shipped beside it (aloha also ships
+ * keyframe_no_act.xml) can never supply the pose.
+ *
+ * Until 2026-12-11 only the entry's keyframe was read. aloha keeps its keyframe in
+ * keyframe_ctrl.xml, included from aloha.xml, so its pose was stripped and never
+ * applied: both arms spawned at qpos0 with every target 0 and never came to rest
+ * (wrist_rotate still at 0.3-0.9 rad/s after 4 s). Natively, from the keyframe, the
+ * same model is at rest within a second.
+ */
+export function chooseHomePose(entry, poses, includes, fallback = null) {
+  const seen = new Set();
+  const visit = (path) => {
+    if (seen.has(path)) return null;
+    seen.add(path);
+    if (poses.get(path)) return poses.get(path);
+    for (const child of includes.get(path) || []) {
+      const found = visit(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(entry) || fallback || null;
+}
+
+/** The files an MJCF file <include>s, in document order, resolved against its own directory. */
+export function includedFiles(path, xml) {
+  const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
+  const out = [];
+  for (const m of String(xml).replace(/<!--[\s\S]*?-->/g, '').matchAll(/<include\b[^>]*\bfile\s*=\s*"([^"]+)"/g)) {
+    const parts = [];
+    for (const seg of (dir + m[1]).split('/')) {
+      if (seg === '..') parts.pop();
+      else if (seg && seg !== '.') parts.push(seg);
+    }
+    out.push(parts.join('/'));
+  }
+  return out;
+}
+
 /** Applies every patch a pack needs. Returns the rewritten XML plus what changed. */
 function patchRobotXml(packId, xml) {
   const notes = [];
@@ -367,7 +415,10 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
   let done = 0;
   let bytes = 0;
   const patched = [];
-  let homePose = null;
+  // Every XML file's captured pose and includes, for chooseHomePose once all are written:
+  // the workers finish in any order, and the pose can live in an included file.
+  const poses = new Map();
+  const includes = new Map();
 
   const writeOne = async (file) => {
       // Keyed on repo as well as commit: two sources can both pin "master",
@@ -395,8 +446,8 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
       const text = new TextDecoder('utf-8').decode(data);
       const result = patchRobotXml(packId, text);
       if (result.notes.length) patched.push({ path: file.path, notes: result.notes });
-      // The entry XML is the one that carries the robot's home pose.
-      if (result.homePose && file.path === manifest.entry) homePose = result.homePose;
+      if (result.homePose) poses.set(file.path, result.homePose);
+      includes.set(file.path, includedFiles(file.path, text));
       FS.writeFile(full, new TextEncoder().encode(result.xml));
     } else {
       FS.writeFile(full, data);
@@ -420,6 +471,14 @@ export async function ensureRobotPack(mujoco, packId, sceneDir, opts = {}) {
     }
   });
   await Promise.all(workers);
+
+  // Four robots keep their home keyframe in Menagerie's scene wrapper rather than in
+  // the robot file (google_barkour_vb, ...); the manifest generator lifted it into
+  // sceneSettings.homePose. Without this fallback the Robot picker loaded the scene
+  // with that keyframe stripped and no pose to replace it: barkour_vb spawned at qpos0,
+  // 95 mm inside the floor, and was thrown upward on the first step. The environment
+  // loader already fell back the same way.
+  const homePose = chooseHomePose(manifest.entry, poses, includes, manifest.sceneSettings?.homePose || null);
 
   return {
     entry: manifest.entry,

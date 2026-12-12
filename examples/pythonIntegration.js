@@ -8,6 +8,11 @@ import { solveIk } from './utils/ik.js';
 import { appendConsoleLine, showConsoleWelcome } from './utils/consoleOutput.js';
 import { STARTER_SCRIPT } from './utils/starterProgram.js';
 import { createEditorStorage } from './utils/editorStorage.js';
+import { checkScene, formatHealth } from './utils/sceneHealth.js';
+import { readPhysicsOptions, writePhysicsOptions } from './utils/physicsOptions.js';
+import { readFixtures } from './utils/fixtures.js';
+import { runMotion, syncPlayback, endPlayback } from './utils/motionRunner.js';
+import { buildSceneExport, zipFiles } from './utils/sceneExport.js';
 const editorModuleVersion = new URL(import.meta.url).searchParams.get('v');
 const { BlockEditor } = await import(`./utils/BlockEditor.js${editorModuleVersion ? `?v=${encodeURIComponent(editorModuleVersion)}` : ''}`);
 
@@ -52,15 +57,26 @@ export async function initializePythonEnvironment(demo) {
             return Array.from(demo.simulation.ctrl);
         };
 
+        // Back to the spawn the last load recorded (see spawnState.js), not qpos0:
+        // a registry robot has no keyframe left, so qpos0 is wherever its file puts it.
         window.resetSimulation = () => {
             if (!demo.simulation) return;
+            if (typeof demo.resetToSpawn === 'function') { demo.resetToSpawn(); return; }
             demo.simulation.resetData();
             demo.simulation.forward();
             demo.simClock?.reset(0);
         };
 
+        // scene_health(): the invariants a load or reset can break, in plain language.
+        window.robospaceSceneHealth = () => {
+            const report = checkScene(demo);
+            return JSON.stringify({ ...report, lines: formatHealth(report) });
+        };
+
         window.stepSimulation = (n = 1) => {
             if (!demo.simulation) return 0;
+            // Step from the true state, never from a replayed pose (motionRunner.js).
+            syncPlayback(demo);
             const count = Math.max(1, Math.min(Math.floor(Number(n) || 1), 100000));
             for (let i = 0; i < count; i++) demo.simulation.step();
             // Keep the clock in step with every stepping site, or time silently runs
@@ -408,8 +424,12 @@ export async function initializePythonEnvironment(demo) {
             return arr.length;
         };
 
+        // The state writers first take the true state back from a replay, if one has a
+        // recorded pose in the simulation, so the write lands on what the script computed
+        // and the replay keeps it (motionRunner.js).
         window.setQpos = (values) => {
             if (!demo.simulation) return 0;
+            syncPlayback(demo);
             const n = writeInto(demo.simulation.qpos, values, 'set_qpos');
             demo.simulation.forward();
             return n;
@@ -417,6 +437,7 @@ export async function initializePythonEnvironment(demo) {
 
         window.setQvel = (values) => {
             if (!demo.simulation) return 0;
+            syncPlayback(demo);
             const n = writeInto(demo.simulation.qvel, values, 'set_qvel');
             demo.simulation.forward();
             return n;
@@ -457,7 +478,10 @@ export async function initializePythonEnvironment(demo) {
          */
         window.robospaceNextFrame = (timeoutMs = 50) => new Promise((resolve) => {
             let settled = false;
-            const finish = () => { if (!settled) { settled = true; resolve(); } };
+            // The script resumes on the true state, not on a replayed pose: released after
+            // the frame is drawn (main.js _releaseFrameWaiters), so the screen still shows
+            // the replay, whose next frame keeps this state aside again (motionRunner.js).
+            const finish = () => { if (!settled) { settled = true; syncPlayback(demo); resolve(); } };
             demo._frameWaiters.push(finish);
             setTimeout(finish, timeoutMs);
         });
@@ -478,74 +502,22 @@ export async function initializePythonEnvironment(demo) {
          *
          * @returns {{steps:number, recorded:number, ms:number}}
          */
+        // The stepping and recording live in motionRunner.js, where a Node test runs them
+        // against a real model.
         window.robospaceRunMotion = (specJson) => {
-            const sim = demo.simulation;
-            const model = demo.model;
-            if (!sim || !model) throw new Error('No model is loaded.');
-
             const spec = typeof specJson === 'string' ? JSON.parse(specJson) : specJson;
-            const { start = null, goal = null, seconds = 0 } = spec;
-            const timestep = model.getOptions().timestep;
-            if (!(timestep > 0)) throw new Error(`Cannot step: timestep is ${timestep}.`);
-
-            const steps = Math.max(1, Math.min(Math.round(seconds / timestep), 200000));
-            // One recorded frame per rendered frame, so playback runs at wall-clock speed.
-            const recordEvery = Math.max(1, Math.round((1 / 60) / timestep));
-
-            const ctrl = sim.ctrl;
-            const nu = ctrl.length;
-            const from = start ? start.slice(0, nu) : Array.from(ctrl);
-            const to = goal ? goal.slice(0, nu) : from;
-
-            const frames = (demo.playback && demo.playback.frames) || [];
-            const t0 = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-
-            let completedSteps = 0;
-
-            for (let s = 1; s <= steps; s++) {
-                const a = s / steps;
-                for (let i = 0; i < nu; i++) ctrl[i] = from[i] + a * (to[i] - from[i]);
-                sim.step();
-                completedSteps = s;
-                if (s % recordEvery === 0 || s === steps) frames.push(Float64Array.from(sim.qpos));
-                // Bail out rather than finish a long motion the user has cancelled.
-                if (s % 500 === 0 && window._pythonShouldStop) break;
-            }
-            if (demo.simClock) {
-                demo.simClock.advance(completedSteps, timestep);
-            }
-
-            // Keep the true dynamic state so it can be restored when playback ends —
-            // replaying frames writes qpos only, and stopping mid-frame would otherwise
-            // leave the model in a pose the script never actually computed.
-            demo.playback = {
-                frames,
-                index: demo.playback ? demo.playback.index : 0,
-                finalState: { qpos: Float64Array.from(sim.qpos), qvel: Float64Array.from(sim.qvel) },
-            };
-
-            const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-            return { steps: completedSteps, recorded: frames.length, ms };
+            return runMotion(demo, spec, { shouldStop: () => !!window._pythonShouldStop });
         };
 
         /** Drops any pending playback and shows the current state immediately. */
-        window.robospaceSkipPlayback = () => {
-            if (!demo.playback) return false;
-            const final = demo.playback.finalState;
-            demo.playback = null;
-            if (final && demo.simulation) {
-                demo.simulation.qpos.set(final.qpos);
-                demo.simulation.qvel.set(final.qvel);
-                demo.simulation.forward();
-            }
-            return true;
-        };
+        window.robospaceSkipPlayback = () => endPlayback(demo);
 
         window.resetKeyframe = (k) => {
             const m = demo.model;
             if (!m || !demo.simulation) return false;
             const i = Number(k);
             if (!Number.isInteger(i) || i < 0 || i >= m.nkey) return false;
+            syncPlayback(demo);     // or the replay's end would put the old state back
             demo.simulation.resetDataKeyframe(i);
             demo.simulation.forward();
             // resetDataKeyframe sets d->time = key_time[k] in C, so mirror that rather
@@ -630,9 +602,61 @@ export async function initializePythonEnvironment(demo) {
             };
         };
 
-        window.renderCameraImage = (nameOrId, width = 320, height = 240, format = 'numpy') => {
+        window.renderCameraImage = (nameOrId, width = 320, height = 240, format = 'numpy', profile = 'mujoco') => {
             if (!demo.cameraViewer || !demo.renderer || !demo.scene || !demo.simulation || !demo.model) return null;
-            return demo.cameraViewer.captureImage(demo.renderer, demo.scene, demo.simulation, demo.model, nameOrId, width, height, format);
+            const p = profile === 'studio' ? 'studio' : 'mujoco';
+            return demo.cameraViewer.captureImage(demo.renderer, demo.scene, demo.simulation, demo.model, nameOrId, width, height, format, p);
+        };
+        window.robospaceSetLighting = (mood) => {
+            if (!demo.renderProfiles) throw new Error('Lighting moods need the default renderer.');
+            demo.renderProfiles.setLighting(String(mood));
+            return demo.renderProfiles.lighting;
+        };
+        // fixtures(): the room's moving parts (the kitchen drawer), see utils/fixtures.js.
+        window.robospaceFixtures = () => JSON.stringify(readFixtures(demo.model, demo.simulation));
+
+        // physics_options() / set_physics(): MuJoCo's solver settings (model.opt) by name.
+        // A change lasts until the scene is loaded again; see utils/physicsOptions.js.
+        window.robospacePhysicsOptions = () => JSON.stringify(readPhysicsOptions(demo.model));
+        window.robospaceSetPhysics = (changesJson) =>
+            JSON.stringify(writePhysicsOptions(demo.model, JSON.parse(String(changesJson))));
+        // Simulated seconds per wall second over the last full second of live stepping,
+        // or null while paused, replaying, or before a second has passed.
+        // export_scene(): the scene and its state are captured now, synchronously, so
+        // the zip is of this moment; compressing and downloading finish a moment later,
+        // which is why Python needs no await (and cannot forget one).
+        window.robospaceExportScene = (download = true) => {
+            const exp = buildSceneExport(demo, { appVersion: editorModuleVersion ? 'v=' + editorModuleVersion : null });
+            const bytes = exp.files.reduce((n, f) => n + f.bytes.length, 0);
+            if (download) {
+                zipFiles(exp.files).then((zip) => {
+                    const url = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }));
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = exp.name;
+                    document.body.appendChild(a);
+                    a.click();
+                    document.body.removeChild(a);
+                    setTimeout(() => URL.revokeObjectURL(url), 10000);
+                    window.pythonOutput?.('Downloaded ' + exp.name + ' (' + (zip.length / 1048576).toFixed(1) + ' MB).');
+                }).catch((err) => {
+                    window.pythonOutput?.('Could not export the scene: ' + (err && err.message ? err.message : err), 'error');
+                });
+            }
+            return JSON.stringify({
+                name: exp.name, entry: exp.manifest.entry, files: exp.files.length,
+                megabytes: Math.round(bytes / 1048576 * 10) / 10,
+                environment: exp.manifest.environment ? exp.manifest.environment.envId || null : null,
+            });
+        };
+        window.robospaceRealTimeFactor = () => {
+            const f = demo.realTime ? demo.realTime.factor : null;
+            return Number.isFinite(f) ? f : null;
+        };
+        window.robospaceSetRenderProfile = (name) => {
+            if (!demo.renderProfiles) throw new Error('Render profiles are not available.');
+            demo.renderProfiles.setScreenProfile(String(name));
+            return demo.renderProfiles.screen;
         };
 
         // ─── VLA transport ────────────────────────────────────────────────
@@ -2058,7 +2082,14 @@ def get_control():
     return window.getControl().to_py()
 
 def reset():
-    """Reset the simulation to its initial state and zero the clock."""
+    """Reset to where the scene started and zero the clock.
+
+    "Where it started" is the robot in its home pose, standing on its support and
+    settled, exactly as it appeared when the scene loaded. It is not MuJoCo's qpos0:
+    registry robots have their keyframe removed at load time, and qpos0 can leave a
+    mobile robot floating a metre above the floor. reset_keyframe(k) still applies a
+    keyframe your own scene declares.
+    """
     window.resetSimulation()
 
 def step(n=1):
@@ -2965,11 +2996,16 @@ def help_api():
         ('control', ['set_control', 'get_control', 'get_actuator_ranges']),
         ('state', ['get_qpos', 'get_qvel', 'set_qpos', 'set_qvel', 'get_joint',
                    'set_joint', 'reset', 'reset_keyframe', 'step', 'forward', 'kinematics']),
-        ('time', ['get_time', 'get_steps', 'dt', 'is_paused']),
+        ('time', ['get_time', 'get_steps', 'dt', 'is_paused', 'real_time_factor']),
+        ('physics settings', ['physics_options', 'set_physics']),
+        ('room fixtures', ['fixtures', 'drawer_open_fraction']),
+        ('diagnostics', ['scene_health']),
+        ('research', ['export_scene']),
         ('scenes (these DO need await)', ['list_robots', 'load_robot', 'load_scene',
                                           'list_environments', 'load_environment', 'environment_info']),
         ('sensors', ['sensor', 'sensors', 'sensor_names', 'sensor_info', 'get_sensor_data', 'print_sensors']),
         ('cameras', ['camera_names', 'camera_info', 'camera_image', 'show_camera', 'hide_camera', 'get_camera_names', 'get_camera_info', 'print_cameras']),
+        ('rendering', ['set_lighting', 'set_render_profile']),
     ]
     g = globals()
     print("")
@@ -3016,13 +3052,18 @@ def hide_camera():
     """Hide the camera PiP window."""
     window.hideCameraViewer()
 
-def camera_image(camera_id=0, width=320, height=240, format="numpy"):
+def camera_image(camera_id=0, width=320, height=240, format="numpy", profile="mujoco"):
     """Capture an image from a camera sensor.
 
     format='numpy': returns uint8 numpy array of shape (height, width, 3).
     format='base64': returns base64 PNG data URL string.
+    profile='mujoco' (default) draws it the way MuJoCo's own renderer does, which is
+    what policies are trained on. profile='studio' draws it the way the screen does:
+    tone mapped, with image lighting and the model's PBR materials.
     """
-    res = window.renderCameraImage(camera_id, width, height, format)
+    if profile not in ('mujoco', 'studio'):
+        raise ValueError("profile must be 'mujoco' or 'studio'")
+    res = window.renderCameraImage(camera_id, width, height, format, profile)
     if not res:
         return None
     if format == 'numpy':
@@ -3033,6 +3074,127 @@ def camera_image(camera_id=0, width=320, height=240, format="numpy"):
 def get_camera_image(camera_id=0, width=320, height=240, format="numpy"):
     """Capture an image from a camera sensor."""
     return camera_image(camera_id, width, height, format)
+
+def set_lighting(mood="noon"):
+    """Light the scene on screen for a time of day: 'morning', 'noon' or 'evening'.
+
+    Only what you see changes. camera_image() keeps its default profile, so the
+    frames a policy is shown do not depend on the mood.
+    """
+    return str(window.robospaceSetLighting(mood))
+
+def fixtures():
+    """The room's moving parts, such as the kitchen drawer, as a list of dicts.
+
+    Each has name (the body, for body_pos), label, joint, position (metres out from
+    closed), range, open_fraction (0.0 closed, 1.0 all the way out) and grip (the point
+    to hold it by, in the same Z-up metres as body_pos and move_to, or None).
+    Empty when no room is loaded or the room has none.
+    """
+    return json.loads(window.robospaceFixtures())
+
+def drawer_open_fraction(name=None):
+    """How far a drawer is open: 0.0 closed, 1.0 all the way out.
+
+    With no name, the room's only drawer. Name it ('drawer' or 'rs_env_drawer') when
+    a room has several.
+
+        print(drawer_open_fraction())     # 0.0 in a freshly loaded kitchen
+    """
+    found = fixtures()
+    if name is not None:
+        want = str(name)
+        found = [f for f in found if f['name'] == want or f['name'] == 'rs_env_' + want or f['label'] == want]
+    if not found:
+        raise ValueError("No drawer here. Load the kitchen first: await load_environment('kitchen')")
+    if len(found) > 1:
+        raise ValueError("Several drawers: name one of " + ", ".join(f['label'] for f in found))
+    return found[0]['open_fraction']
+
+def physics_options():
+    """The solver settings this scene runs with, as a dict.
+
+    timestep (s), integrator ('Euler', 'RK4', 'implicit', 'implicitfast'), cone
+    ('pyramidal', 'elliptic'), solver ('PGS', 'CG', 'Newton'), jacobian, iterations,
+    ls_iterations, noslip_iterations, tolerance, impratio, density, viscosity,
+    gravity and wind. These are MuJoCo's own option names, so a value here can be
+    copied into an <option> element of a scene file.
+    """
+    return json.loads(window.robospacePhysicsOptions())
+
+def set_physics(**settings):
+    """Change solver settings by name, for example
+    set_physics(integrator='RK4', timestep=0.001) or set_physics(gravity=[0, 0, -1.62]).
+
+    Every value is checked before any is written, so a mistake changes nothing.
+    Returns the settings as they are afterwards. The change lasts until the scene is
+    loaded again (E, Reload Env, a new robot or room), because each robot file is
+    tuned for its own settings. A smaller timestep is more accurate and costs more
+    steps per simulated second; real_time_factor() shows whether the device keeps up.
+    """
+    if not settings:
+        raise ValueError("set_physics needs at least one setting, e.g. set_physics(timestep=0.001)")
+    clean = {}
+    for k, v in settings.items():
+        if hasattr(v, 'tolist'):
+            v = v.tolist()
+        elif isinstance(v, tuple):
+            v = list(v)
+        if isinstance(v, list):
+            # numpy scalars in a plain list, e.g. [0, 0, np.float32(-9.8)]: json cannot
+            # write them, and they would skip the finiteness check below.
+            v = [x.item() if hasattr(x, 'item') and not isinstance(x, (list, tuple, str)) else x for x in v]
+        if v is None:
+            raise ValueError(k + " needs a value (got None)")
+        # NaN and infinity would reach JavaScript as invalid JSON, a SyntaxError that
+        # names neither the setting nor the value.
+        for x in (v if isinstance(v, list) else [v]):
+            if isinstance(x, float) and not math.isfinite(x):
+                raise ValueError(k + " must be a finite number (got " + repr(settings[k]) + ")")
+        try:
+            json.dumps(v, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError(k + " must be a number, a name or a list of numbers (got " + repr(settings[k]) + ")")
+        clean[k] = v
+    return json.loads(window.robospaceSetPhysics(json.dumps(clean, allow_nan=False)))
+
+def export_scene(download=True):
+    """Download the running scene as a zip that loads in native MuJoCo 3.14.
+
+    It holds the scene's folder as compiled (for a room: the composed scene, the room,
+    the props and the robot's files), the physics options as they are now (including
+    any set_physics() change), the state now and the spawn state, and
+    load_in_mujoco.py, which loads it with pip's mujoco in that state:
+
+        pip install mujoco==3.14.0
+        python load_in_mujoco.py          # steps 2 s and prints qpos
+        python load_in_mujoco.py --view   # opens MuJoCo's viewer
+
+    The scene is captured when you call this; the download follows a moment later.
+    Returns a summary dict. download=False builds the summary without downloading.
+    """
+    info = json.loads(window.robospaceExportScene(bool(download)))
+    if download:
+        print("Exporting " + info["name"] + ": " + str(info["files"]) + " files, " + str(info["megabytes"]) + " MB before compression")
+    return info
+
+def real_time_factor():
+    """Simulated seconds per wall-clock second over the last second of live stepping.
+
+    1.0 means real time. Below about 0.9 this device cannot step the physics as fast
+    as real time and the status bar says so; the results are the same, only slower.
+    None while paused, while a recorded motion is replaying, or before a full second
+    has run. A script runs without the screen updating, so read this between runs.
+    """
+    f = window.robospaceRealTimeFactor()
+    return None if f is None else float(f)
+
+def set_render_profile(name="studio"):
+    """Draw the screen in 'studio' (tone mapped, image lighting, PBR materials) or
+    'mujoco' (the capture's materials and textures, untoned, for comparing). The
+    screen is still sRGB-encoded and lit by the app's ambient light, so it is not the
+    captured pixels: camera_image() returns those."""
+    return str(window.robospaceSetRenderProfile(name))
 
 # Sensor functions
 def get_sensor_data():
@@ -3199,6 +3361,28 @@ async def load_environment(name, robot=None):
         for w in info.get('warnings') or []:
             print("Warning: " + w)
     return info
+
+def scene_health(quiet=False):
+    """Check the scene for the problems that make a robot float, freeze or fall.
+
+    Prints a short report and returns it as a dict with keys ok, issues and metrics.
+    It checks that any recorded motion still replaying belongs to this robot, that the
+    simulation is not paused after an error, that Reset has a starting state to return
+    to, that a mobile or legged robot is standing on something (and how far above or
+    into it), whether the robot can stand without a controller, and how much of the
+    2 GB simulator memory is in use. Every issue has a plain-language message.
+
+        report = scene_health()
+        if not report['ok']:
+            print([i['code'] for i in report['issues']])
+    """
+    report = json.loads(window.robospaceSceneHealth())
+    if not quiet:
+        for line in report.pop('lines', []):
+            print(line)
+    else:
+        report.pop('lines', None)
+    return report
 
 def environment_info():
     """The current room, in the robot's frame (metres, Z up), or None.
@@ -3768,6 +3952,11 @@ export function setupPythonIDE(demo) {
                 window.pythonOutput('  Pyodide ships a fixed set of packages; numpy is available, most PyPI packages are not.', 'warn');
                 return;
             }
+            // A script starts from the true state. The last script's replay may still have
+            // a recorded pose in the simulation, and get_qpos(), set_joint() and the rest
+            // must not read a picture (motionRunner.js). Here, after the package await, so
+            // no frame can run between this and the script's first line.
+            if (window._roboDemo) syncPlayback(window._roboDemo);
             await window.pyodide.runPythonAsync(code);
             runOk = true;
         } catch (error) {

@@ -1,0 +1,30 @@
+<mujoco model="render parity">
+  <!-- A fixed scene for tools/render/parity.mjs: textured floor, coloured materials
+       with different specular and shininess, a transparent geom, one shadowing light,
+       and the camera every renderer is compared from. The tool fills in RECOLOUR (the
+       positive-control variant), UNIFORM (texuniform, which changes how a plane tiles)
+       and REPEAT. top_cam looks straight down at bare floor, where the checker period
+       is measured. -->
+  <visual>
+    <headlight ambient="0.3 0.3 0.3" diffuse="0.6 0.6 0.6" specular="0 0 0"/>
+    <global offwidth="640" offheight="480"/>
+  </visual>
+  <asset>
+    <texture name="checker" type="2d" builtin="checker" rgb1="0.2 0.3 0.4" rgb2="RECOLOUR" width="256" height="256"/>
+    <material name="floor" texture="checker" texrepeat="REPEAT" texuniform="UNIFORM"/>
+    <material name="red" rgba="0.8 0.15 0.1 1" specular="0.3" shininess="0.6"/>
+    <material name="green" rgba="0.2 0.7 0.25 1" specular="0.1" shininess="0.2"/>
+    <material name="blue" rgba="0.15 0.3 0.85 1" specular="0.5" shininess="0.9"/>
+    <material name="grey" rgba="0.5 0.5 0.5 0.5"/>
+  </asset>
+  <worldbody>
+    <light name="key" pos="0.5 -0.5 2" dir="-0.2 0.2 -1" directional="true" castshadow="true"/>
+    <geom name="floor" type="plane" size="1.5 1.5 0.05" material="floor"/>
+    <geom name="box" type="box" pos="0 0 0.1" size="0.1 0.1 0.1" material="red"/>
+    <geom name="ball" type="sphere" pos="0.3 0.15 0.12" size="0.12" material="green"/>
+    <geom name="can" type="cylinder" pos="-0.3 0.2 0.12" size="0.08 0.12" material="blue"/>
+    <geom name="glass" type="box" pos="0.05 -0.35 0.08" size="0.08 0.08 0.08" material="grey"/>
+    <camera name="parity_cam" pos="1.2 -1.2 0.9" xyaxes="1 1 0 -0.35 0.35 0.87" fovy="45"/>
+    <camera name="top_cam" pos="0.9 -0.9 3" xyaxes="1 0 0 0 1 0" fovy="15"/>
+  </worldbody>
+</mujoco>

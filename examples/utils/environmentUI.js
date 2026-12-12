@@ -9,6 +9,9 @@
 //   a Menagerie path ("franka_emika_panda/scene.xml")  → the pinned pack for it
 //   an upload ("custom_scenes/<name>/scene.xml" with a robospace_upload.json marker,
 //     written by FileUploadManager)                    → composed in place
+//   a library robot on its own floor, from Python load_robot()
+//     ("custom_scenes/<id>_dev/scene.xml" with a robospace_pack.json marker,
+//     written by window.robospaceLoadRobot)            → the pinned pack it names
 //   anything else (agent scenes, Python scenes, Meta-World, dataset tasks) already
 //     has a world of its own, so the Environment picker is disabled for it.
 //
@@ -22,8 +25,21 @@
 
 import { listEnvironments, getEnvironment } from '../environments/environments.js';
 import { MENAGERIE_MODELS } from './menagerieManifest.js';
+import { entryForStagePath } from './stageScene.js';
+import { emitAnalytics, megabytes } from './analytics.js';
+import { heapBytes } from './wasmHeap.js';
 
 export const UPLOAD_MARKER = 'robospace_upload.json';
+// Written beside the bare-robot scene that Python load_robot() builds. Without it that
+// scene looked like any agent scene ("already has its own world"), so
+// load_robot('x') followed by load_environment('kitchen') was refused.
+export const PACK_MARKER = 'robospace_pack.json';
+const PACK_ID = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The marker file window.robospaceLoadRobot writes beside its scene.xml. */
+export function packMarkerFile(packId, entry = 'scene.xml') {
+  return { path: PACK_MARKER, content: JSON.stringify({ pack: packId, entry }) };
+}
 const ENV_ENTRY_SUFFIX = '/robospace_environment.xml';
 const ENV_META = 'robospace_env.json';
 const DEFAULT_ROBOT_SCENE = 'universal_robots_ur5e/scene.xml';
@@ -99,11 +115,21 @@ export class EnvironmentController {
       return { robot: null, reason: 'This environment scene has lost its metadata; pick the robot again.' };
     }
     if (MENAGERIE_PATHS.has(scene)) return { robot: { kind: 'menagerie', xmlPath: scene } };
+    // A floorless entry loaded on its stage (stageScene.js) is still that robot.
+    const staged = entryForStagePath(scene);
+    if (staged && MENAGERIE_PATHS.has(staged)) return { robot: { kind: 'menagerie', xmlPath: staged } };
     const m = /^custom_scenes\/([^/]+)\/([^/]+)$/.exec(scene);
     if (m) {
       const marker = readJson(FS, `/working/custom_scenes/${m[1]}/${UPLOAD_MARKER}`);
       if (marker) {
         return { robot: { kind: 'upload', dir: `custom_scenes/${m[1]}`, entry: marker.entry || m[2], label: marker.label || m[1] } };
+      }
+      // Only the file the marker names is the bare robot; anything else written into
+      // the same folder is someone's own scene. The id is checked for shape here and
+      // against the pack manifests by the loader, which never trusts it further.
+      const pack = readJson(FS, `/working/custom_scenes/${m[1]}/${PACK_MARKER}`);
+      if (pack && typeof pack.pack === 'string' && PACK_ID.test(pack.pack) && m[2] === (pack.entry || 'scene.xml')) {
+        return { robot: { kind: 'pack', id: pack.pack } };
       }
     }
     return { robot: null, reason: 'This scene already has its own world. Pick a robot from the Robot picker to place it in a room.' };
@@ -141,7 +167,7 @@ export class EnvironmentController {
     if (!this.active) return false;
     const { robot } = this.describeScene(sceneValue);
     if (!robot || robot.kind === 'environment') return false;
-    await this.apply(this.active.envId, robot);
+    await this.apply(this.active.envId, robot, { route: 'robot_swap' });
     return true;
   }
 
@@ -152,7 +178,7 @@ export class EnvironmentController {
       else {
         const robot = this.active?.robot || this.describeScene().robot;
         if (!robot) { this.say(this.describeScene().reason || 'Pick a robot first.', 'warn'); this.refresh(); return; }
-        await this.apply(value, robot);
+        await this.apply(value, robot, { route: 'toolbar' });
       }
     } catch (_) {
       // apply()/clear() already reported it; put the dropdown back.
@@ -181,7 +207,7 @@ export class EnvironmentController {
    * Places `robot` in room `envId`. Returns the loader's result. Throws after
    * reporting, so Python sees the error and the toolbar puts its dropdown back.
    */
-  async apply(envId, robotIn) {
+  async apply(envId, robotIn, { route = 'other' } = {}) {
     const env = getEnvironment(envId);
     if (!env) throw new Error(`Unknown environment "${envId}". Try one of: ${listEnvironments().map((e) => e.id).join(', ')}`);
     if (!this.supported()) throw new Error('Environments need the default physics build. Remove ?mj=legacy from the address.');
@@ -191,8 +217,13 @@ export class EnvironmentController {
     this.busy = true;
     this.refresh();
     const started = performance.now();
+    // Analytics names a pack by its id; an upload is only ever "upload", never its
+    // file or folder name, which the user chose.
+    const robotLabel = (r) => (r?.kind === 'pack' ? r.id : r?.kind === 'menagerie' ? r.xmlPath : r?.kind === 'upload' ? 'upload' : 'unknown');
+    let robotForEvent = robotIn;
     try {
       const robot = await this._resolvePack(robotIn);
+      robotForEvent = robot;
       const [{ applyEnvironment }, packs] = await Promise.all([this.loader(), this.packs()]);
       const label = robot.kind === 'pack'
         ? (packs.getRobotManifest(robot.id)?.label || robot.id)
@@ -240,9 +271,28 @@ export class EnvironmentController {
       for (const w of result.warnings) this.say(`  ${w}`, 'warn');
       for (const n of result.notes) this.say(`  ${n}`);
       bridge?.emitDirty?.('scene');
+      emitAnalytics('environment_apply_completed', {
+        env: envId,
+        robot: robotLabel(robot),
+        route,
+        ms: Math.round(performance.now() - started),
+        heap_mb: megabytes(heapBytes(demo.model)),
+        slot: slot?.id || slot?.label || '',
+        settled: result.settled?.atRest ? 1 : 0,
+        warnings: result.warnings.length,
+      });
       return result;
     } catch (err) {
       this.say(`✗ Could not place the robot in the ${env.label.toLowerCase()}: ${err.message || err}`, 'error');
+      emitAnalytics('environment_apply_failed', {
+        env: envId,
+        robot: robotLabel(robotForEvent),
+        route,
+        ms: Math.round(performance.now() - started),
+        heap_mb: megabytes(heapBytes(demo.model)),
+        error_code: err?.code || 'APPLY_FAILED',
+        _message: String(err?.message || err).slice(0, 500),
+      });
       throw err;
     } finally {
       this.busy = false;
@@ -263,7 +313,7 @@ export class EnvironmentController {
       if (robot.kind === 'upload') {
         const { clearUploadEnvironment } = await this.loader();
         const entry = `${robot.dir}/${robot.entry}`;
-        await demo.reloadScene(entry);
+        await demo.reloadScene(entry, { route: 'environment_clear' });
         clearUploadEnvironment(demo.mujoco.FS, robot.dir);
         demo.parentBridge?._ensureSceneOption?.(robot.label || robot.dir, entry);
         demo.parentBridge?.emitDirty?.('scene');
@@ -346,7 +396,7 @@ export function installEnvironmentGlobals(controller) {
       source = controller.active?.robot || controller.describeScene().robot;
       if (!source) throw new Error(controller.describeScene().reason || 'Load a robot first, or pass robot=.');
     }
-    await controller.apply(envId, source);
+    await controller.apply(envId, source, { route: 'python' });
     return JSON.stringify(controller.info());
   };
   window.robospaceEnvironmentInfo = () => {

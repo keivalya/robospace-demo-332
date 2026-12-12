@@ -1,8 +1,13 @@
 # Environments: a room around any robot
 
-**Last verified against the code: 2026-12-07**, on the `environments` branch. All Node
-suites passed that day. **Nothing here has been checked in a browser yet**: every Node
-suite stubs three.js, so rendering, shadows, the camera and the riser are unverified.
+**Last verified against the code: 2026-12-11**, on the `scene-switching` branch. All Node
+suites passed that day. Some of it has been seen in headless Chrome (SwiftShader):
+- the kitchen drawer, closed and opened;
+- dynamixel_2r on its floor post beside the warehouse conveyor;
+- trossen_wxai on the living-room desk, turned to fit;
+- Python `load_robot()` followed by `load_environment()`.
+
+Shadows, the camera and every other robot and room are still unchecked in a browser.
 
 The runtime trace (entry points, step order, ordering constraints, silent failures) is
 section F of `robospace-nextjs/docs/ARCHITECTURE.md`. This doc covers the design, the
@@ -68,7 +73,11 @@ This keeps several things true:
   above the base plane".
 - **The robot file is never patched.** It stays byte-for-byte upstream, and the pack cache
   is untouched.
-- **Reset and E return the robot to its spawn.** The spawn is the robot's own origin.
+- **Reset returns to the spawn.** The spawn is the state the last load recorded
+  (`finishSceneLoad`): the home pose, settled, with the robot at its own origin. **E**
+  reloads the scene and records it again. Until 2026-12-11 Reset went to MuJoCo's
+  `qpos0` instead, which for a library robot (its keyframe stripped) is wherever the
+  file puts it: pal_tiago's base 0.96 m above the floor.
 - **Snapshots need no robot-pose field.**
 
 The alternative, moving the robot by wrapping its `<include>` in `<body pos>`, **does not
@@ -97,6 +106,8 @@ with the robot's names:
 | Exactly one plane, named `rs_env_floor` | Robots that touch the ground only through explicit contact `<pair>`s (apollo, toddlerbot) have those pairs remapped to it. |
 | Every body with a joint has an explicit `<inertial>` | A robot whose compiler sets `inertiafromgeom="false"` would otherwise leave it massless. Keep the geom `mass` too. |
 | Visual-only detail has `contype="0" conaffinity="0"` | A rug or a floor marking that collides lifts whatever stands on it. |
+| A `<joint>` is `type="slide"`, with `limited="true"`, a `range` (lo < hi) and `damping` > 0 | A hinge's range is read in the robot's angle unit, which the room cannot know. A robot's compiler may set `autolimits="false"`, so a range alone does not limit. An undamped fixture never comes to rest. |
+| `<contact>` holds only `<exclude>`, between `world` and `rs_env_` bodies | A fixture inside a static cabinet would otherwise rub against it: MuJoCo never filters contacts with the world body on its own. |
 | Free bodies rest exactly on the surface beneath them, with a realistic mass | The default density of 1000 kg/m³ makes a hollow mug solid. The gate catches 0.5 mm of air. |
 
 Renderer limits apply as well (see "Renderer constraints" in the project's working notes):
@@ -106,6 +117,28 @@ Renderer limits apply as well (see "Renderer constraints" in the project's worki
 - Keep visible geometry in `geom_group < 3`.
 
 Rooms are cutaways: walls on the back and both sides, with the camera side open.
+
+**Fixtures.** Version 2 of the kitchen (2026-12-11) has a working drawer in the counter,
+`rs_env_drawer`:
+- a slide joint, 0 to 0.4 m, with damping 20 N·s/m and friction loss 3 N;
+- a real cavity, carved by splitting the counter into five boxes around it, so the drawer
+  and anything in it move freely;
+- an explicit inertial: 2.9 kg in all, computed from its six panels and checked against
+  MuJoCo's own;
+- a grip site, `rs_env_drawer_grip`, on the handle;
+- `<exclude body1="world" body2="rs_env_drawer"/>`. Without it the drawer touches nothing
+  at rest and opens the same; with a box riding in it, the exclude is what keeps the
+  drawer's own panels out of the counter's contacts.
+
+From Python, `fixtures()` lists them (name, joint, position, range, open fraction, grip
+position), and `drawer_open_fraction()` reads one. Measured in `test:env`: 15 N for 0.3 s
+opens it 10.4 cm at 0.52 m/s; it then coasts 4.30 cm, between half and all of the
+undamped `m·v0/b` (7.59 cm), because the friction loss stops it sooner; pulled hard it
+stops at 40.1 cm; a box in it rides out with it. The damping and friction are a modelling
+choice, not a measurement of a real drawer.
+
+Rooms may not have actuators, so nothing in a room moves by itself; a conveyor that runs
+is not built.
 
 **The `rs_env` default class.** The frame and every prop carry `childclass="rs_env"`.
 That class re-states MuJoCo's built-in geom, joint and site defaults: type, contype,
@@ -124,7 +157,7 @@ control test, one robot's defaults made the props fall 4.9 m through the floor.
    - `props`.
 3. **Bump the room's `version`**, and `ENVIRONMENTS_VERSION` if the library shape changed.
    The version is recorded in every saved scene and in the parity fixtures, so a stale
-   reference fails loudly.
+   reference fails loudly. The kitchen is at version 2 (the drawer).
 4. Run the checks:
    - `npm run test:env`;
    - `npm run test:env:gate`;
@@ -152,9 +185,41 @@ are measured at the home pose; `reach` samples random joint configurations.
 | `reach` | Farthest horizontal distance of any leaf body over 256 seeded random joint samples |
 | `manipDir` | The heading the robot works toward. First choice: the side with the longest reach, when that is lopsided (Stretch). Otherwise: the direction of the end effector at home. Otherwise `+x` (`manipSource: "default +x"`). |
 
-Profiles are cached by pack commit or by a hash of the uploaded XML, and by
-`PROFILE_VERSION`. **Bump `PROFILE_VERSION` whenever the probe or the measurement
-changes.**
+A robot whose feet collide only through contact `<pair>`s in its scene (apptronik_apollo:
+every geom `contype="0"`) has those geoms measured as collision geometry
+(`contactGeoms`, from the pairs). Before `PROFILE_VERSION` 4 its profile fell back to the
+drawn soles, 4.5 mm lower, and it spawned that far above every floor.
+
+**Shipped profiles.** `robotProfiles.js` holds the profile of every pinned pack (68; none
+for ms_human_700 or shadow_dexee, which do not load), so a room skips compiling the robot
+alone, the step that pushed the heaviest robots past the 2 GB heap. It is generated by
+`npm run profiles` with this build and the same code (`tools/gen-robot-profiles.mjs`).
+- **Keys.** A pack's profile is keyed by pack id, commit, a digest of its manifest entry and
+  scene settings (`packProfileKey`), and `PROFILE_VERSION`. An entry that no longer
+  matches is simply not found, and the robot is measured at runtime.
+- **Uploads** are measured at runtime and cached in IndexedDB by a hash of the cleaned XML,
+  the home pose from its keyframe and its floor pairs (`uploadProfileKey`). Until
+  2026-12-11 the key was the XML alone, so an upload edited only in its keyframe reused
+  the profile measured at the old pose.
+- **Staleness.** `test:profiles` recomputes `SOURCE_DIGEST` (`tools/profile-digest.mjs`):
+  the code lines of all of `robotProfile.js`, plus every top-level declaration reachable
+  from the functions that decide what is measured (`profileRobot`, `pairGeomIds`,
+  `sceneSettingsXml`, `robotProbeXml`, `cleanRobotXmlDetailed`, `extractAndStripKeyframes`,
+  `chooseHomePose`, `includedFiles`), followed through helpers and imports. Comments do
+  not count. Until 2026-12-11 it hashed a hand-kept list of functions and missed
+  `applyPose`, `robotNames`, `cleanPlanes`, `attrsOf` and `attrList`.
+- **Which pose is measured.** A pack's home pose is the first keyframe in the files its
+  entry reaches through `<include>`, in the order MuJoCo numbers keys
+  (`chooseHomePose`), else the pose the manifest lifted from Menagerie's scene wrapper.
+  Until 2026-12-11 only the entry's own keyframe was read, and aloha, whose keyframe is in
+  `keyframe_ctrl.xml`, loaded at `qpos0` with every target 0 (`PROFILE_VERSION` 5).
+
+**When the probe or the measurement changes:** bump `PROFILE_VERSION`, run
+`npm run profiles`, then `npm run test:profiles`. `npm run profiles -- <id>` reruns one
+pack, only to fill one a full run missed: it refuses when the table was made with other
+profiling code, since it would stamp the new digest over every old entry. A rerun that
+fails keeps the pack's old entry. A worker that has not finished in 3 minutes is killed
+(`ROBOSPACE_PROFILE_TIMEOUT_MS` raises it).
 
 **2. Candidates** (`placementCandidates`). Which branch applies depends on the robot:
 
@@ -170,6 +235,24 @@ changes.**
     gap (`riserFor`). It is visual only because the robot is welded to the world and
     needs no support, while a collision riser would hit the very geometry that caused
     the lift.
+  - When the base still sits above what is under it, a **visual-only stand** holds it
+    (`standFor`), so nothing appears to hover:
+    - a **plinth** of the base's footprint, when nothing of the robot hangs below the base;
+    - otherwise a **clamp**: a post beside the robot, clear of every part of it at home,
+      with an arm to the side of the base. The arm goes to the first side where it meets
+      nothing of the robot but its base;
+    - beside a warehouse pedestal, whose disk has no room for a post, the post stands on
+      the floor, clear of the pedestal and of the room (dynamixel_2r hung 530 mm over
+      the pedestal before).
+
+    The stand is checked against the room like the robot: a plinth through the kitchen's
+    cutting board counts as clash, and the ranking moves on. It clears the robot only as
+    posed at home, so a swinging arm can pass through it, and it never collides.
+  - A robot that faces the surface and does not fit is tried at the other three quarter
+    turns, ranked after every facing candidate (`turned`). trossen_wxai's two bases are
+    0.92 m apart with the arms facing each other, so its measured working direction runs
+    across the rig; facing the coffee table put one base 450 mm out over the floor, and it
+    now stands on the desk, turned 90°.
 - **A floor-standing fixed robot** is one more than 1.2 m tall above its support
   (`FLOOR_STANDING_HEIGHT`; google_robot is one). It goes on the floor, like a mobile
   robot.
@@ -182,8 +265,9 @@ changes.**
     the surface edge, then backs off in 10 cm steps.
   - Its working direction faces the area's `facing`.
 
-**3. Ranking** (`rankCandidates`). Box-clear candidates come first, in slot order. The
-rest are sorted by overhang, then by overlap volume.
+**3. Ranking** (`rankCandidates`). Box-clear candidates come first, in slot order, facing
+before turned. The rest are sorted by overhang, then by overlap volume (robot and stand),
+then facing before turned.
 
 Boxes only *rank* candidates. They are too coarse to reject one, because an arm reaching
 over a bench overlaps the bench's box without touching it. A base overhanging its table
@@ -231,6 +315,13 @@ Four Robot-picker entries are a scene with the robot inline (`entryIsScene`: iit
 Panda and xArm7 hands, realsense_d435i). Their floor is removed rather than stacking two
 floors at different heights.
 
+**A robot from Python's `load_robot()`** stands on its own floor in
+`custom_scenes/<id>_dev/scene.xml`, with a `robospace_pack.json` marker naming the pack.
+The marker is what lets `load_environment()` and the Environment picker place it; without
+it (before 2026-12-11) the scene looked like an agent's own world and was refused with
+"This scene already has its own world". Only the file the marker names counts, and its id
+must look like a pack id; the loader checks it against the manifests.
+
 **Uploads** are composed in place, inside their own `custom_scenes/<name>/`, so their
 meshes resolve:
 
@@ -259,12 +350,36 @@ the scene that is still running (ARCHITECTURE §F, "Silent failures").
 
 | Command | What it proves | Network |
 |---|---|---|
-| `npm run test:env` | Composer output, room rules, placement maths with synthetic profiles, scene settings, the `rs_env` class, the heap message. 183 checks, each risky one with a "must happen" control. | no |
+| `npm run test:env` | Composer output, room rules (joints and contact excludes included), placement maths with synthetic profiles (stands, turns), scene settings, the `rs_env` class, the heap message, the kitchen drawer. 222 checks, each risky one with a "must happen" control. | no |
+| `npm run test:profiles` | The shipped profiles match the code (`PROFILE_VERSION`, `SOURCE_DIGEST`), measure what a runtime measurement does, and fit the heap; upload keys. `-- quick` skips the heap run. | no |
+| `npm run test:stage` | Floorless robots on a stage; stands in a room, compiled. | first run only |
 | `npm run test:env:gate` | Every room × Panda, UR5e, SO-101, Stretch 3 and a synthetic upload, through `applyEnvironment`. Checks a clean spawn (≤ 1 mm), props at rest, settling, and a 5 s hold. 174 checks. | first run only |
-| `npm run test:env:snapshot` | Save → wipe → restore for a pack and an upload. A failed switch leaves the running scene, its files and a save untouched. | first run only |
-| `npm run test:env:sweep` | All 70 packs × 3 rooms, one worker process per robot, reading pack files from the local `mujoco_menagerie` checkout. Writes `.cache/env-sweep/report.md`. **Not a gate.** | no (`ROBOSPACE_SWEEP_NETWORK=1` to use the CDN) |
+| `npm run test:env:snapshot` | Save → wipe → restore for a pack and an upload. A failed switch leaves the running scene, its files and a save untouched. `load_robot()` then a room. | first run only |
+| `npm run test:env:sweep` | All 70 packs × (robot alone + 3 rooms), one worker process per robot, reading pack files from the local `mujoco_menagerie` checkout. Writes `.cache/env-sweep/report.md`, with per row: the support gap at spawn and after a Reset, the pop in the first 100 ms, 3 s drift, and the heap before and after. **Not a gate.** | no (`ROBOSPACE_SWEEP_NETWORK=1` to use the CDN) |
 
 Packs are cached on disk under `.cache/robot-packs` (`ROBOSPACE_PACK_CACHE` to move it).
+
+**Sweep, 2026-12-11, rerun after the aloha fix and the stand changes:** **ok 231, WARN 41,
+FAIL 8.** Against the run below: aloha WARN → ok in all three rooms (its home pose, below),
+and fourier_n1 in the kitchen FAIL → WARN, because it fitted the heap this time. Nothing
+in this round changes its memory use: it sits at the edge of the 2 GB heap, so expect
+either result. No other row changed verdict, slot or reason, apart from the drift
+distances of falling humanoids.
+
+**Sweep, 2026-12-11, first run:** 70 robots × (robot alone + 3 rooms) in 100 s: **ok 228,
+WARN 43, FAIL 9.**
+- **FAIL:** ms_human_700 × 4 and shadow_dexee × 4, as below; fourier_n1 in the kitchen,
+  out of heap.
+- **Fixed since 12-07:** apptronik_apollo (FAIL → WARN in all three rooms: it no longer
+  hovers, and now fits the heap with its shipped profile); dynamixel_2r in the warehouse
+  and trossen_wxai in the living room (WARN → ok).
+- **aloha "not at rest after settling" in every room**, open in that run, is fixed. Its
+  keyframe lives in `keyframe_ctrl.xml`, which `aloha.xml` includes, and the pack read only
+  the entry's keyframe. So aloha loaded at `qpos0` with every target 0, and its light wrist
+  servos (kp 10.4, damping 1.2) were still at 0.3 to 0.9 rad/s after 4 s. Native MuJoCo
+  3.14 does the same from `qpos0`, and is at rest within 1 s from the keyframe. With the
+  pose found (`chooseHomePose`), aloha rests in 0.5 s, alone and in every room.
+- **Still open:** flybody's floor `solref` gap is the known one (physics-accuracy.md).
 
 **Sweep, 2026-12-07:** 70 robots × 3 rooms in 83 s: **ok 170, WARN 33, FAIL 7.**
 
@@ -289,14 +404,16 @@ Packs are cached on disk under `.cache/robot-packs` (`ROBOSPACE_PACK_CACHE` to m
     `mujoco.HEAPU8` aborts the module.
 - **`?mj=legacy` has no environments.** Profiling needs `geom_aabb` and `mj_kinematics`,
   which the 3.3.2 binding lacks.
-- **Articulated fixtures.** Drawers and doors that open are out of scope for authored
-  rooms, as they are for the agent.
+- **Articulated fixtures.** The kitchen drawer is the only one. Rooms may have damped,
+  limited slide joints; hinges (doors) and anything driven (a running conveyor) are not
+  supported. The agent still never authors fixtures.
 - **Uncontrolled legged robots fall.** Placement puts them on the floor correctly; they need
   a controller to stand.
 - **Browser checks are still needed:**
   - each room with UR5e, Panda, Stretch, SO-101 and a quadruped;
-  - the floor rotating with the room, shadows, the riser and the camera;
-  - Reset and **E**;
+  - the floor rotating with the room, shadows, the riser, the stands and the camera;
   - a URDF upload placed in the kitchen;
-  - `load_environment` and `environment_info()` from Python;
   - save and reload restoring the room.
+
+  `npm run test:browser:switch` covers robot and room switching, Reset and **E** in
+  headless Chrome; see its report for what it saw.

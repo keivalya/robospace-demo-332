@@ -427,7 +427,7 @@ export class FileUploadManager {
 
       // Compile first. A rejected scene must not replace the selected scene or
       // params.scene while the previous, valid robot is still rendering.
-      await this.parentContext.reloadScene(sceneInfo.xmlPath);
+      await this.parentContext.reloadScene(sceneInfo.xmlPath, { route: 'upload' });
       this.markUpload(dir, entry, label);
 
       if (this.parentContext.parentBridge?._ensureSceneOption) {

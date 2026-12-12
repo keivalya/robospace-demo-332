@@ -19,7 +19,7 @@
     <script defer src="https://unpkg.com/blockly/blockly.min.js"></script>
     <script defer src="https://unpkg.com/blockly/python_compressed.js"></script>
     <script defer src="https://unpkg.com/jszip@3.10.1/dist/jszip.min.js"></script>
-    <link rel="stylesheet" href="./style.css?v=74">
+    <link rel="stylesheet" href="./style.css?v=75">
 </head>
 
 <body>
@@ -79,6 +79,7 @@
                 <div class="ide-dropdown-divider"></div>
                 <button class="ide-dropdown-item" data-action="reset-code" role="menuitem">Reset code to default</button>
                 <button class="ide-dropdown-item" data-action="reload-env" role="menuitem">↺ Reload Env</button>
+                <button class="ide-dropdown-item" data-action="copy-diagnostics" role="menuitem" title="Copy a report of the scene's state, for a bug report">Copy diagnostics</button>
             </div>
             <input type="file" id="ide-import-file" accept=".py,text/x-python" style="display:none" />
         </div>
@@ -158,7 +159,7 @@
                 <button id="pause-button" class="sim-control" title="Pause/Play (Space)" aria-label="Pause or play simulation">⏸</button>
                 <button id="reset-button" class="sim-control" title="Reset robot (R)" aria-label="Reset robot">↺</button>
             </div>
-            <script type="module" src="./examples/main.js?v=74"></script>
+            <script type="module" src="./examples/main.js?v=75"></script>
         </div>
 
         <!-- Vertical divider -->

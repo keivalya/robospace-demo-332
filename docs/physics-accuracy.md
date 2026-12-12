@@ -4,6 +4,11 @@
 `test:env:snapshot`, `test:scene` and `test:env` all passed that day. `test:metaworld`
 was not run, because it needs the Meta-World asset tree (`MW_ASSETS`).
 
+**Partly re-verified 2026-12-11** on the `scene-switching` branch: section 6 is new
+(`test:physics-options`), section 5 was rerun with its new robot-only column, the
+live-loop timing item under "Not verified" was measured in headless Chrome and fixed, and
+section 7 (`test:export`) is new.
+
 "Accurate" covers three claims, each with its own test:
 
 1. **The browser computes what native MuJoCo computes.** The browser runs the official
@@ -14,8 +19,8 @@ was not run, because it needs the Meta-World asset tree (`MW_ASSETS`).
    correct.
 
 **What is not claimed:** that the simulation matches a real robot (sim-to-real), anything
-about rendering, or that the live render loop keeps real time. See "Not verified" at the
-end.
+about rendering, or that contact friction has real materials' values (it is MuJoCo's
+default, μ = 1; see section 6). See "Not verified" at the end.
 
 ## 1. Engine parity: `npm run test:physics`
 
@@ -188,14 +193,163 @@ failed with "Error opening file", which was a dead module, not 119 placement bug
 2026-12-07 result is in `environments.md`: ok 170, WARN 33, FAIL 7, with every FAIL
 explained.
 
+Since 2026-12-11 each robot also has a robot-only column (its own scene, as the Robot
+picker loads it), so 280 cells, and each cell is judged by `sceneHealth.checkScene`:
+the support gap under a floating robot, a fixed base drawn floating, a robot that cannot
+stand unaided, the pop in the first 100 ms, and the gap after a Reset. The 2026-12-11
+result: **ok 228, WARN 43, FAIL 9.** The FAILs are the three known ones: ms_human_700
+and shadow_dexee cannot load on this build (4 each), and fourier_n1 runs out of heap in
+the kitchen. The WARNs are almost all legged robots with no controller falling over, which
+is the physics; `environments.md` has the rest.
+
+## 6. Solver settings, integrators and friction: `npm run test:physics-options`
+
+Python's `physics_options()` reads MuJoCo's `model.opt` by name, and
+`set_physics(**settings)` writes it (`examples/utils/physicsOptions.js`). Every value is
+checked before any is written, so one bad value changes nothing. A change lasts until the
+scene is loaded again, because each robot file is tuned for its own settings. The suite
+checks the plumbing against the real WASM model: MuJoCo's defaults read back by name;
+gravity is written in place and used (a ball falls 0.2025 m in 0.5 s at lunar gravity,
+1.22625 m at Earth's, both exact); and timestep 0 is refused, since it would hang the
+step loop.
+
+It also checks two lessons with numbers measured on this build.
+
+**Energy drift on an undamped pendulum** (1.2 rad start, 20 s, largest |E − E₀|, with
+E₀ = 8.92 J):
+
+| Integrator | dt 0.01 | dt 0.002 | Step 5× smaller |
+|---|---|---|---|
+| Euler (MuJoCo's default) | 3.93e-2 | 7.73e-3 | 5.1× less drift: first order |
+| RK4 | 1.10e-5 | 6.75e-8 | 163× less drift |
+| implicit, implicitfast | same as Euler | | nothing here depends on velocity |
+
+**Friction on an incline.** Gravity is tilted, which is the same as tilting the plane. A
+box with μ = 0.5 on both geoms should hold while tan θ < μ, and otherwise accelerate at
+g(sin θ − μ cos θ). The table gives millimetres moved in the second after 0.5 s of
+settling:
+
+| Settings | 0.5 μ | 0.9 μ | 0.95 μ | 1.1 μ (Coulomb: 429.7) |
+|---|---|---|---|---|
+| pyramidal cone (default) | 0.88 | 5.10 | 5.86 | 431.2 |
+| elliptic | 0.62 | 1.44 | 1.57 | 429.9 |
+| elliptic, impratio 10 | 0.06 | 0.14 | 0.16 | 430.4 |
+| elliptic, impratio 100 | 0.01 | 0.01 | 0.02 | 430.3 |
+| elliptic, noslip_iterations 10 | 0.00 | 0.00 | 0.96 | 430.0 |
+| pyramidal, noslip_iterations 10 | 0.72 | 5.11 | 5.79 | 431.2 |
+
+Sliding follows Coulomb's law to within 0.5%. Below the threshold, MuJoCo's soft contacts
+**creep**: with the default settings, 5 mm per second at 90% of the slip angle. That is
+why a cup on a slightly tilted tray slowly walks off it.
+`set_physics(cone='elliptic', impratio=10)` cuts the creep tenfold. On the elliptic cone
+`noslip_iterations` removes it up to 90% of the slip angle (0.00 mm at 0.9 μ), but not at
+95% (0.96 mm, against 1.57 without it). It does nothing on the pyramidal cone.
+
+**Per-material friction was not set, and why.** The plan was a cited coefficient for each
+prop and surface. The best reference found is the Engineering ToolBox table, which names
+no primary source. It has wood on wood (0.25 to 0.5), glass, metals, plastics on steel and
+rubber, but **no ceramic or porcelain at all**, and nothing for cardboard on wood. Those
+are the mug, cup, bowl, cereal box, carton and parcel. Values for them would be guesses
+presented as physics. Changing only the surfaces does nothing either, because MuJoCo takes
+the **larger** μ of two touching geoms, and every prop has 1. So props and rooms keep
+MuJoCo's default of 1, which is higher than most real dry pairs, and this document says
+so instead.
+
+**The live render loop and real time.** This was measured in headless Chrome on
+2026-12-11. The loop resynced whenever a frame was more than 35 ms late, and a resync
+took no steps. Below about 28 frames a second, every frame resynced and **the physics
+stopped**: 0.12 simulated seconds in 3 wall seconds at 9 fps, and exactly 0 under 4× and
+10× CPU throttling. The robot just stayed wherever it had been placed. Replay had the
+matching fault: one recorded frame of about 16 ms per rendered frame, so a 2 s motion took
+7.9 s at 16 fps and 25 s at 5 fps, and would run at double speed on a 120 Hz display.
+
+Now (`examples/utils/realTime.js`):
+- **Stepping** (`stepFrame`): a late frame catches up at most 100 ms of simulated time, and
+  spends at most 30 ms of wall time stepping, always at least one step. Capping only the
+  simulated debt left a step's cost unbounded: on a device that needs 1.2 ms of wall per
+  simulated ms, every frame stepped the full 100 ms and the page fell to 9 fps (modelled);
+  with the budget it draws 29 fps at 0.76× real time. One step at 75 ms, which
+  `set_physics()` can produce, gives 13 fps instead of a frame every few seconds. Both
+  are modelled in `test:physics-options`, not measured in a browser.
+- **No bursts:** paused and replay frames ask for a resync, so Play, `skip_playback()` or a
+  Reset during a replay starts stepping from now instead of catching up 100 ms at once.
+- **Replay:** placed by simulated time, from each frame's recorded time (`advanceReplay`).
+  A motion appended while another replays starts from where that one really ended
+  (`motionRunner.js`): before, it started from the replayed pose with zero velocity, and
+  a thrown ball's second motion began mid-air at rest.
+- **Who owns the state during a replay:** the replay keeps the true state aside the moment
+  before it first draws a recorded pose (`showReplayFrame`). Everything that needs the
+  true state back calls `syncPlayback`, which restores it only if a recorded pose is in the
+  simulation: the next motion, Python's `set_qpos`, `set_qvel`, `step` and
+  `reset_keyframe`, the start of each script, and the return from `yield_control()`. The
+  first version of the append fix restored the last motion's end state unconditionally,
+  and so threw away whatever a script wrote between two motions: `run(.5)`,
+  `set_qvel(up 10 m/s)`, `run(.5)` ended at −9.81 m/s instead of +5.10 m/s, and a
+  `step(250)` between two runs was discarded while the clock kept it (review E).
+  `test:physics-options` checks the rule against a real model in Node, and
+  `npm run test:browser:replay` checks the page wires it: after `yield_control()` and in a
+  script started with Run, both mid-replay, Python reads the true state, and the replay
+  ends on what that script wrote.
+- **Readout:** the status bar shows a real-time factor to two decimals whenever it falls
+  below 0.9, and Python's `real_time_factor()` reads it. It counts only what the render
+  loop stepped (Python's `step()` and `run()` used to inflate it), drops a window with a
+  gap over 1 s between frames (a compile or a long script is not slowness), and forgets
+  its reading when a new model loads. The chip is compared with what it shows rather than
+  with the last reading, so it also clears on the first frame after a reload.
+- **One call steps at most 200,000 times** (400 s at the default 2 ms timestep, 2 s at
+  1e-5). A longer `run()` or `move_joints()` is refused with the numbers; it used to stop
+  early without a word.
+
+Measured after the change, in the same harness:
+
+| Measurement | Result |
+|---|---|
+| Stepping at ~10 fps, CPU throttle 1× / 4× / 10× | 0.99× / 0.97× / 0.93× real time |
+| A 2 s motion's replay at ~9 fps / ~4.5 fps | 2.2 s / 2.4 s |
+| Readout at a forced 4 fps | "0.4× real time", when it printed one decimal; it prints two now, and a later check at 600 px showed "0.40×" with the suffix hidden |
+
+The suite runs the real `stepFrame`, `advanceReplay`, `RealTimeMeter` and `runMotion`
+(the last on a real model). Its controls: the old rule, which must freeze in the same
+harness; the same loop with no wall budget, which must fall below 10 fps; a replay that
+really has moved the live state before a motion is appended; and, for state written
+between motions, the old unconditional restore, which fails five of its checks with the
+numbers above. It also scans
+`main.js` to check that the render loop uses them, since `_renderFrame` needs WebGL.
+
+`set_physics()` checks types instead of coercing them: `gravity="123"` used to become
+`[1, 2, 3]`, and `""`, `[]` and Python's `True` became 0 or 1. NaN and infinity are
+refused in Python with the setting's name.
+
+## 7. Exported scenes in native MuJoCo: `npm run test:export`
+
+`export_scene()` downloads the running scene as a zip: the scene's folder as compiled, the
+live physics options, the state now (with the solver warm start) and the spawn state,
+and `load_in_mujoco.py`. The test places the uploaded fixture arm in the kitchen, drives
+it for 0.5 s with the integrator switched to RK4, exports, and steps 1 s more on both
+sides with the same controls. Measured 2026-12-11:
+
+| | max difference after 1 s |
+|---|---|
+| the arm's 3 dofs, from the export | 0 (bit-identical) |
+| the drawer and props, from the export | 2.1e-5 (resting contact) |
+| control: the XML alone, from a fresh `MjData` | 2.4e-6 |
+| control: the exported state, without the exported options (Euler) | 2.1e-4 |
+
+Both controls must be at least 1000 times further than the export, or the comparison
+could not see what the export carries. Not covered: a pack robot (the case uses the
+offline upload), and a mesh whose inertia native compiles differently (Stretch's
+`link_SG3_gripper_body`, section 1).
+
 ## Not verified
 
 - **Sim-to-real.** No claim is made about real robots. Robot dynamics are whatever
   Menagerie's models say.
 - **Rendering.** Every Node suite stubs three.js.
-- **Live-loop timing.** The render loop drops simulated time on frames over 35 ms and
-  applies controls once per frame. That is deliberately left for the next pass. Motion
-  calls (`move_to`, `run`) are unaffected, because they step synchronously.
+- **Live-loop timing on real hardware.** Section 6 was measured in headless Chrome with
+  SwiftShader, at 4–10 fps, and the wall budget is modelled in Node. Neither a real laptop
+  nor a phone has been measured. Controls set through `control_loop` are still applied
+  once per rendered frame, not once per step.
+- **Real materials' friction.** Contacts use μ = 1; see section 6 for why.
 - **Mesh contact in step parity, separately.** Inertials are injected but meshes are not.
   A mesh that compiles differently and touches something during a run would show up only
   as a step-parity divergence, with nothing pointing at the mesh.

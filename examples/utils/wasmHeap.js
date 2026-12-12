@@ -64,3 +64,27 @@ export function recordHeap(demo, model) {
   }
   return bytes;
 }
+
+/** The heap's hard ceiling: the official build is linked with a 2 GB maximum. */
+export const HEAP_CAP_BYTES = 2048 * MB;
+
+/**
+ * True for the allocation failure a full heap produces ("Cannot enlarge memory",
+ * measured 2026-12-07 with apptronik_apollo after another robot). The previous scene
+ * keeps running after it, so it is worth explaining rather than showing raw.
+ * mj_stackAlloc's "out of memory" is a different failure (the keyframe abort, which
+ * kills the module) and is excluded.
+ */
+export function isOutOfMemory(err) {
+  const msg = String(err?.message || err || '');
+  return /Cannot enlarge memory|could not allocate memory|out of memory/i.test(msg) && !/mj_stackAlloc/.test(msg);
+}
+
+/** What to tell the user when a scene does not fit. `model` is the scene still loaded. */
+export function outOfMemoryMessage(model, what = 'This robot') {
+  const used = heapBytes(model);
+  return `${what} needs more memory than the simulator has left`
+    + `${used ? ` (${Math.round(used / MB)} MB of its ${Math.round(HEAP_CAP_BYTES / MB)} MB are in use)` : ''}. `
+    + 'Memory from earlier scenes is only returned when the page reloads. The previous scene is still loaded. '
+    + 'Save your work, reload the page, then choose this robot first.';
+}
