@@ -277,19 +277,58 @@ Now (`examples/utils/realTime.js`):
   A motion appended while another replays starts from where that one really ended
   (`motionRunner.js`): before, it started from the replayed pose with zero velocity, and
   a thrown ball's second motion began mid-air at rest.
-- **Who owns the state during a replay:** the replay keeps the true state aside the moment
-  before it first draws a recorded pose (`showReplayFrame`). Everything that needs the
-  true state back calls `syncPlayback`, which restores it only if a recorded pose is in the
-  simulation: the next motion, Python's `set_qpos`, `set_qvel`, `step` and
-  `reset_keyframe`, the start of each script, and the return from `yield_control()`. The
-  first version of the append fix restored the last motion's end state unconditionally,
-  and so threw away whatever a script wrote between two motions: `run(.5)`,
+- **Who owns the state during a replay** (since 2026-12-12): the simulation holds the true
+  state at all times except inside one draw. To draw a recorded frame, the render loop
+  borrows the simulation (`withReplayPose` in `motionRunner.js`):
+  1. it keeps the true `qpos` and `qvel` aside (`playback.borrowed`);
+  2. it writes the recorded pose, with zero velocity, and runs `forward`;
+  3. it draws the screen and the picture-in-picture;
+  4. it puts the true state back and runs `forward` again, in a `finally`.
+
+  Nothing else ever sees a recorded pose. This replaced a rule that left the recorded
+  pose in the simulation between frames and restored the true state only at the call
+  sites that remembered to ask (`syncPlayback`). An independent review (2026-12-12)
+  found that the list of sites was never complete:
+  - a save or autosave, which lands about 4 s after Run and so usually mid-replay,
+    stored the drawn pose with every velocity zero;
+  - Python after any `await` other than `yield_control()` read the drawn pose, and
+    `set_joint` wrote it back as the state;
+  - the JavaScript writers (`simSetObjectPose`, the Meta-World reset and actions)
+    started from the drawn pose;
+  - `camera_image()` mixed the true camera with bodies posed from the replay;
+  - a drag while paused mid-replay was lost when the replay ended;
+  - the run summary sent to the parent (`RUN_COMPLETE`) included an earlier script's
+    path.
+
+  `syncPlayback` is still called at those sites and is now a no-op between frames. A
+  drag while paused ends the replay first. A save reads `trueState(demo)`, which is
+  right even inside a draw. A capture during a replay poses the bodies from the true
+  state before it renders. A script's run summary uses only the frames recorded after
+  it started (`runStart`).
+
+  `forward` between steps does not change a trajectory: 1,500 steps with `mj_forward`
+  and the energy calls run every 7th step are bit-identical to 1,500 without, under
+  both friction cones. So the extra `forward` per drawn frame costs time, not accuracy.
+
+  The rule before that one restored the last motion's end state unconditionally, and so
+  threw away whatever a script wrote between two motions: `run(.5)`,
   `set_qvel(up 10 m/s)`, `run(.5)` ended at −9.81 m/s instead of +5.10 m/s, and a
   `step(250)` between two runs was discarded while the clock kept it (review E).
-  `test:physics-options` checks the rule against a real model in Node, and
-  `npm run test:browser:replay` checks the page wires it: after `yield_control()` and in a
-  script started with Run, both mid-replay, Python reads the true state, and the replay
-  ends on what that script wrote.
+
+  `test:physics-options` checks the rule against a real model in Node, 23 checks with
+  controls:
+  - the state between frames is bit-exact, while the drawn pose differs;
+  - a write or `step` between frames survives;
+  - a draw that throws still releases;
+  - clearing the replay loses nothing;
+  - a pause holds its frame;
+  - source scans check that only `withReplayPose` borrows, that a drag while paused ends
+    the replay, and that saves, exports and captures use the true state.
+
+  `npm run test:browser:replay` (14 checks) checks the real page in headless Chrome. It
+  covers a save mid-replay, Python after `asyncio.sleep`, a pause, a write then
+  `skip_playback()`, `camera_image()` bytes mid-replay against after it, and a script
+  started with Run mid-replay. Each fix was removed once to confirm its test then fails.
 - **Readout:** the status bar shows a real-time factor to two decimals whenever it falls
   below 0.9, and Python's `real_time_factor()` reads it. It counts only what the render
   loop stepped (Python's `step()` and `run()` used to inflate it), drops a window with a
@@ -313,7 +352,7 @@ The suite runs the real `stepFrame`, `advanceReplay`, `RealTimeMeter` and `runMo
 harness; the same loop with no wall budget, which must fall below 10 fps; a replay that
 really has moved the live state before a motion is appended; and, for state written
 between motions, the old unconditional restore, which fails five of its checks with the
-numbers above. It also scans
+numbers above. Removing the release from `withReplayPose` fails six. It also scans
 `main.js` to check that the render loop uses them, since `_renderFrame` needs WebGL.
 
 `set_physics()` checks types instead of coercing them: `gravity="123"` used to become

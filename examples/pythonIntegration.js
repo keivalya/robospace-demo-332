@@ -13,6 +13,7 @@ import { readPhysicsOptions, writePhysicsOptions } from './utils/physicsOptions.
 import { readFixtures } from './utils/fixtures.js';
 import { runMotion, syncPlayback, endPlayback } from './utils/motionRunner.js';
 import { buildSceneExport, zipFiles } from './utils/sceneExport.js';
+import { readContacts, readEnergy } from './utils/visualizers.js';
 const editorModuleVersion = new URL(import.meta.url).searchParams.get('v');
 const { BlockEditor } = await import(`./utils/BlockEditor.js${editorModuleVersion ? `?v=${encodeURIComponent(editorModuleVersion)}` : ''}`);
 
@@ -605,6 +606,12 @@ export async function initializePythonEnvironment(demo) {
         window.renderCameraImage = (nameOrId, width = 320, height = 240, format = 'numpy', profile = 'mujoco') => {
             if (!demo.cameraViewer || !demo.renderer || !demo.scene || !demo.simulation || !demo.model) return null;
             const p = profile === 'studio' ? 'studio' : 'mujoco';
+            // While a recording replays, the bodies on screen are posed at a recorded frame
+            // but the simulation (and so the camera's own pose) holds the true state
+            // (motionRunner.js). Pose them from the true state, or the image would mix the
+            // two. With no replay they are already posed from it, and are left alone so
+            // captures stay what they were.
+            if (demo.playback && typeof demo._syncTransforms === 'function') demo._syncTransforms();
             return demo.cameraViewer.captureImage(demo.renderer, demo.scene, demo.simulation, demo.model, nameOrId, width, height, format, p);
         };
         window.robospaceSetLighting = (mood) => {
@@ -657,6 +664,44 @@ export async function initializePythonEnvironment(demo) {
             if (!demo.renderProfiles) throw new Error('Render profiles are not available.');
             demo.renderProfiles.setScreenProfile(String(name));
             return demo.renderProfiles.screen;
+        };
+
+        // ─── Teaching overlays and the live plot (utils/visualizers.js) ──────
+        //
+        // Read between frames, so always from the true state: the render loop borrows
+        // the simulation only inside its own draw (motionRunner.js).
+        window.robospaceVisualize = (changesJson) => {
+            if (!demo.visualizers) throw new Error('Overlays are not available.');
+            return JSON.stringify(demo.visualizers.set(JSON.parse(changesJson || '{}')));
+        };
+        // forward() first, so the list describes the state as it is now, including a
+        // set_qpos() since the last step. It changes no trajectory: test:visualizers
+        // steps 1,500 times with and without reads and compares bit for bit.
+        window.robospaceContacts = () => {
+            const m = demo.model, sim = demo.simulation;
+            if (!m || !sim) return '[]';
+            sim.forward();
+            const geoms = readNames(m, m.name_geomadr, m.ngeom, 'geom');
+            const bodies = readNames(m, m.name_bodyadr, m.nbody, 'body');
+            const name = (list, i) => (i >= 0 ? list[i] : null);
+            return JSON.stringify(readContacts(demo.mujoco, m, sim).map((c) => ({
+                geom1: name(geoms, c.geom1), geom2: name(geoms, c.geom2),
+                body1: name(bodies, c.body1), body2: name(bodies, c.body2),
+                pos: c.pos, normal: c.normal, dist: c.dist,
+                normal_force: c.normal_force, force: c.force,
+            })));
+        };
+        window.robospaceEnergy = () => {
+            if (!demo.model || !demo.simulation) throw new Error('No scene is loaded.');
+            const e = readEnergy(demo.mujoco, demo.model, demo.simulation);
+            if (!e) throw new Error('This physics build cannot compute energy.');
+            return JSON.stringify(e);
+        };
+        window.robospacePlot = (source, show) => {
+            if (typeof demo.setPlotSource !== 'function') throw new Error('The live plot is not available.');
+            if (source !== null && source !== undefined) demo.setPlotSource(String(source));
+            if (show !== null && show !== undefined) demo.setPlotVisible(!!show);
+            return JSON.stringify({ source: demo.plotSource, visible: !!(demo.livePlotter && demo.livePlotter.visible) });
         };
 
         // ─── VLA transport ────────────────────────────────────────────────
@@ -3006,6 +3051,7 @@ def help_api():
         ('sensors', ['sensor', 'sensors', 'sensor_names', 'sensor_info', 'get_sensor_data', 'print_sensors']),
         ('cameras', ['camera_names', 'camera_info', 'camera_image', 'show_camera', 'hide_camera', 'get_camera_names', 'get_camera_info', 'print_cameras']),
         ('rendering', ['set_lighting', 'set_render_profile']),
+        ('teaching overlays and plots', ['visualize', 'contacts', 'energy', 'plot']),
     ]
     g = globals()
     print("")
@@ -3195,6 +3241,78 @@ def set_render_profile(name="studio"):
     screen is still sRGB-encoded and lit by the app's ambient light, so it is not the
     captured pixels: camera_image() returns those."""
     return str(window.robospaceSetRenderProfile(name))
+
+def visualize(contacts=None, com=None, joint_axes=None, frames=None):
+    """Draw teaching overlays on the screen, from the simulation as it runs.
+
+    contacts    a dot at every contact, and an arrow for its force (normal and
+                friction together, scaled so the robot's weight is half its size)
+    com         each robot's centre of mass and, for one that stands on its own,
+                a line down to the point under it (it is balanced while that point is
+                inside its feet)
+    joint_axes  every hinge (green) and slide (blue) joint's axis, at the joint
+    frames      each robot body's frame: x red, y green, z blue
+
+    Pass True or False for each; one left out keeps its current setting. Returns
+    which are on. Only the screen shows them: camera_image() and a policy never do.
+    The Show button in the toolbar has the same four switches.
+
+        visualize(contacts=True, com=True)
+        visualize(contacts=False)
+    """
+    changes = {}
+    for key, value in (('contacts', contacts), ('com', com), ('joint_axes', joint_axes), ('frames', frames)):
+        if value is None:
+            continue
+        if not isinstance(value, bool):
+            raise ValueError(key + " must be True or False (got " + repr(value) + ")")
+        changes[key] = value
+    return json.loads(window.robospaceVisualize(json.dumps(changes)))
+
+def contacts():
+    """The contacts the solver is using right now, as a list of dicts.
+
+    Each has geom1 and geom2 (names), body1 and body2 (the bodies they belong to),
+    pos (where, in the same Z-up metres as body_pos), normal (a unit vector from geom1
+    towards geom2), dist (metres apart; negative means overlapping), normal_force
+    (newtons, pushing them apart) and force (the force geom1 puts on geom2, in world
+    axes, friction included). A body pushes back on the other with minus that force.
+
+        total = sum(c['normal_force'] for c in contacts())
+        print(total, 'N')       # a robot standing still: its weight, mass times 9.81
+    """
+    return json.loads(window.robospaceContacts())
+
+def energy():
+    """Mechanical energy now, in joules: a dict with potential (height and springs),
+    kinetic (motion) and total.
+
+    With no friction, damping, motors or collisions, the total stays constant, and how
+    well it does depends on the integrator. Compare set_physics(integrator='Euler')
+    with set_physics(integrator='RK4') on a swinging pendulum. plot('energy') draws all
+    three while the simulation runs.
+    """
+    return json.loads(window.robospaceEnergy())
+
+def plot(source=None, show=True):
+    """Show the live plot, and choose what it draws:
+
+    'joints'         the first eight joint positions (the default)
+    'energy'         potential, kinetic and total energy, in joules
+    'contact_force'  the force on the robot from everything else, in newtons; for a
+                     robot that stands on its own (mobile, legged), its weight too,
+                     and standing still the two are equal
+
+    plot() shows it as it is, plot(show=False) hides it. Returns the source and
+    whether the plot is visible. Energy and contact force are sampled while the
+    simulation steps live, not while a recorded motion replays: a replay shows saved
+    poses, with no velocities, so it has no energy to show.
+
+        plot('energy')
+    """
+    if source is not None and source not in ('joints', 'energy', 'contact_force'):
+        raise ValueError("plot source must be 'joints', 'energy' or 'contact_force' (got " + repr(source) + ")")
+    return json.loads(window.robospacePlot(source, bool(show)))
 
 # Sensor functions
 def get_sensor_data():
@@ -3952,11 +4070,17 @@ export function setupPythonIDE(demo) {
                 window.pythonOutput('  Pyodide ships a fixed set of packages; numpy is available, most PyPI packages are not.', 'warn');
                 return;
             }
-            // A script starts from the true state. The last script's replay may still have
-            // a recorded pose in the simulation, and get_qpos(), set_joint() and the rest
-            // must not read a picture (motionRunner.js). Here, after the package await, so
-            // no frame can run between this and the script's first line.
-            if (window._roboDemo) syncPlayback(window._roboDemo);
+            // A script starts from the true state. Between frames the simulation always
+            // holds it (a replay borrows it only while a frame is drawn, motionRunner.js),
+            // so the sync is defence in depth. Here, after the package await, so no frame
+            // can run between this and the script's first line.
+            if (window._roboDemo) {
+                syncPlayback(window._roboDemo);
+                // Where this script's own motions start, for its RUN_COMPLETE report: a
+                // motion run while the last script's replay is still going appends to it.
+                const pb = window._roboDemo.playback;
+                window._roboDemo.runStart = { playback: pb || null, frames: pb && pb.frames ? pb.frames.length : 0 };
+            }
             await window.pyodide.runPythonAsync(code);
             runOk = true;
         } catch (error) {

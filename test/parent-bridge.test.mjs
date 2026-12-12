@@ -1306,10 +1306,11 @@ console.log('\nguided lab target marker and run completion');
   eq(runMsg?.msg.payload?.sitePos, [0.402, 0.249, 0.348], 'RUN_COMPLETE sends raw MuJoCo site coordinates');
   eq(runMsg?.msg.payload?.ok, true, 'RUN_COMPLETE reports ok status');
 
-  // If kinematic playback is active, RUN_COMPLETE evaluates against playback.finalState,
-  // samples sitePath along playback.frames, reports siteZAxis from site_xmat,
-  // and restores the active playback qpos afterwards.
-  demo.simulation.qpos = new Float64Array([0, 0]);
+  // While a recording replays, the simulation holds the true state between frames (the
+  // render loop borrows it only to draw a frame, motionRunner.js). RUN_COMPLETE reports
+  // that state, samples sitePath along the recording, reports siteZAxis from site_xmat,
+  // and leaves the true state live afterwards.
+  demo.simulation.qpos = new Float64Array([0.4, 0.25]);
   demo.simulation.kinematics = () => {
     demo.simulation.site_xpos = new Float64Array([
       0, 0, 0,
@@ -1321,45 +1322,72 @@ console.log('\nguided lab target marker and run completion');
       0, 0, 1, 0, 1, 0, -1, 0, 0,
     ]);
   };
+  demo.simulation.forward = demo.simulation.kinematics;
   demo.playback = {
     frames: [
       new Float64Array([0.4, -0.15]),
       new Float64Array([0.4, 0.05]),
       new Float64Array([0.4, 0.25]),
     ],
-    index: 0,
-    finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
-    // The replay has drawn a recorded pose into the simulation (motionRunner.showReplayFrame
-    // sets this), so the true state is the one it kept aside.
-    replaying: true,
+    index: 1,
+    borrowed: null,
   };
+  demo.runStart = { playback: demo.playback, frames: 0 };
   sent.length = 0;
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
   const playbackRunMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
-  eq(playbackRunMsg?.msg.payload?.sitePos, [0.4, 0.25, 0.35], 'RUN_COMPLETE reads playback.finalState when replay is active');
+  eq(playbackRunMsg?.msg.payload?.sitePos, [0.4, 0.25, 0.35], 'RUN_COMPLETE reports the true state while a replay is active');
   eq(playbackRunMsg?.msg.payload?.siteZAxis, [1, 0, 0], 'RUN_COMPLETE reports normalized local +Z axis from site_xmat');
   eq(playbackRunMsg?.msg.payload?.sitePath, [
     [0.4, -0.15, 0.35],
     [0.4, 0.05, 0.35],
     [0.4, 0.25, 0.35],
   ], 'RUN_COMPLETE samples sitePath across playback frames');
-  eq(Array.from(demo.simulation.qpos), [0, 0], 'RUN_COMPLETE restores active playback qpos after sampling');
+  eq(Array.from(demo.simulation.qpos), [0.4, 0.25], 'RUN_COMPLETE leaves the true state live after sampling');
 
-  // Before the replay draws anything the live state is the true one, including what the
-  // script wrote after its last motion; the kept finalState is then stale.
+  // A script started while an earlier one's motion was still replaying appends its frames
+  // to that recording. Its report covers its own frames only: labs grade on the path, so
+  // the earlier script's lift must not count for this one.
+  const earlier = demo.playback;
+  demo.runStart = { playback: earlier, frames: 2 };       // frames 0-1 were the last script's
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  eq(sent.find((e) => e.msg.type === 'RUN_COMPLETE')?.msg.payload?.sitePath, [[0.4, 0.25, 0.35]],
+    "a script's report leaves out the frames of the script before it");
+  demo.runStart = { playback: earlier, frames: 3 };       // this script moved nothing
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  eq(sent.find((e) => e.msg.type === 'RUN_COMPLETE')?.msg.payload?.sitePath, [[0.4, 0.25, 0.35]],
+    'a script that moved nothing reports only where it ended');
+  demo.runStart = { playback: { frames: [] }, frames: 2 };   // that replay ended; this one is new
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  eq(sent.find((e) => e.msg.type === 'RUN_COMPLETE')?.msg.payload?.sitePath?.length, 3,
+    'control: a recording the script started itself is reported whole');
+
+  // A state written after the last motion is what is live, and what is reported.
   demo.simulation.qpos = new Float64Array([0.1, 0.2]);
   demo.playback = {
     frames: [new Float64Array([0.4, -0.15]), new Float64Array([0.4, 0.25])],
     index: 0,
-    finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
-    replaying: false,
+    borrowed: null,
   };
+  demo.runStart = { playback: demo.playback, frames: 0 };
   sent.length = 0;
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
   const writtenMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
-  eq(writtenMsg?.msg.payload?.sitePos, [0.1, 0.2, 0.35], 'RUN_COMPLETE reports a state written after the last motion, before any replay frame');
+  eq(writtenMsg?.msg.payload?.sitePos, [0.1, 0.2, 0.35], 'RUN_COMPLETE reports a state written after the last motion');
   eq(Array.from(demo.simulation.qpos), [0.1, 0.2], 'and leaves it live');
+
+  // A save stores the true state. Between frames that is what the simulation holds; if a
+  // save ever ran inside a draw it would find the pose borrowed and use the true one.
+  demo.simulation.qvel = new Float64Array([0.5, -0.5]);
+  eq(bridge._serializeSim()?.qpos, [0.1, 0.2], 'a save between frames stores the live, true state');
+  demo.playback.borrowed = { qpos: new Float64Array([0.7, 0.8]), qvel: new Float64Array([1, 2]) };
+  const inDraw = bridge._serializeSim();
+  eq([inDraw?.qpos, inDraw?.qvel], [[0.7, 0.8], [1, 2]], 'a save during a draw stores the borrowed true state, not the drawn pose');
   demo.playback = null;
+  demo.runStart = null;
 
   // Multi-waypoint and orientation-arrow SET_LAB_TARGET normalization.
   check(readyMsg?.msg.payload?.capabilities?.includes('lab_path'), 'READY advertises lab_path capability');
@@ -1412,9 +1440,9 @@ console.log('\nguided lab target marker and run completion');
       new Float64Array([0.4, 0.25, 0.025]),
     ],
     index: 0,
-    finalState: { qpos: new Float64Array([0.4, 0.25, 0.025]), qvel: new Float64Array([0, 0, 0]) },
-    replaying: true,     // the live pose is a recorded frame (see the RUN_COMPLETE case above)
+    borrowed: null,
   };
+  demo.simulation.qpos = new Float64Array([0.4, 0.25, 0.025]);    // the true state, live
   sent.length = 0;
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
   const bodyRunMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');

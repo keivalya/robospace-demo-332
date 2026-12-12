@@ -24,7 +24,8 @@ import {
 } from '../examples/utils/realTime.js';
 import { readPhysicsOptions, writePhysicsOptions, PHYSICS_ENUMS } from '../examples/utils/physicsOptions.js';
 import {
-  runMotion, MAX_MOTION_STEPS, syncPlayback, showReplayFrame, endPlayback, trueState,
+  runMotion, MAX_MOTION_STEPS, syncPlayback, endPlayback, trueState,
+  nextReplayPose, withReplayPose, heldReplayFrame,
 } from '../examples/utils/motionRunner.js';
 
 let failures = 0;
@@ -123,12 +124,14 @@ const branch = (from, len = 900) => { const k = mainSrc.indexOf(from); return k 
 check(/stepFrame\(this\.mujoco_time, timeMS, timestep \* 1000\.0, stepOnce\)/.test(mainSrc), 'main.js _renderFrame steps through stepFrame');
 check(!/while \(this\.mujoco_time < timeMS/.test(mainSrc), 'main.js has no step loop of its own left');
 check(!/timeMS - this\.mujoco_time > 35/.test(mainSrc), 'main.js no longer drops the debt on a 35 ms gap');
-check(/advanceReplay\(this\.playback, timeMS\)/.test(mainSrc), 'main.js places replay with advanceReplay');
+const runnerSrc0 = fs.readFileSync(new URL('../examples/utils/motionRunner.js', import.meta.url), 'utf8');
+check(/nextReplayPose\(this, timeMS\)/.test(mainSrc) && /advanceReplay\(pb, timeMS\)/.test(runnerSrc0),
+  'main.js places replay with advanceReplay (through motionRunner.nextReplayPose)');
 check(!/frames\[this\.playback\.index\+\+\]/.test(mainSrc), 'main.js no longer replays one frame per rendered frame');
 const pausedBranch = branch('} else if (this.params["paused"]) {', 400);
 check(/holdReplay\(this\.playback\)/.test(pausedBranch) && /this\.mujoco_time = 0;/.test(pausedBranch),
   'the paused branch holds the replay and asks for a resync, so Play does not burst');
-const replayBranch = branch('const { frame: q, done } = advanceReplay(this.playback, timeMS);', 1400);
+const replayBranch = branch('const pose = nextReplayPose(this, timeMS);', 1400);
 check(/this\.mujoco_time = 0;\s*\n\s*this\._sampleRealTime\(timeMS, false\);/.test(replayBranch),
   'every replay frame asks for a resync, so skip_playback or Reset during a replay does not burst');
 
@@ -398,23 +401,24 @@ console.log('run() and move_joints(): runMotion');
   const first = runMotion(demo, { seconds: 0.5 });
   const pb = demo.playback;
   check(first.steps === 250 && pb.frames.length === pb.frameTimes.length, `0.5 s is 250 steps, ${pb.frames.length} frames each with its time`);
-  check(Math.abs(pb.finalState.qpos[2] - z(0.5)) < 1e-6, `the script's state is z(0.5) = ${pb.finalState.qpos[2].toFixed(4)}`);
+  check(Math.abs(d.qpos[2] - z(0.5)) < 1e-6, `the script's state is z(0.5) = ${d.qpos[2].toFixed(4)}`);
 
-  // The render loop replays the first third with the function main.js _renderFrame uses,
-  // which writes poses and zeroes velocity, and then the script appends a second motion.
+  // The render loop replays the first third through the functions main.js _drawFrame
+  // uses, and then the script appends a second motion.
   let t = 1000;
+  let drawnZ = null;
   for (let i = 0; i < 10; i++, t += 1000 / 60) {
-    const { frame } = advanceReplay(pb, t);
-    showReplayFrame(demo, frame);
+    withReplayPose(demo, nextReplayPose(demo, t), () => { drawnZ = d.qpos[2]; });
   }
-  check(d.qpos[2] < z(0.5) - 1 && d.qvel[2] === 0,
-    `control: the replay really has moved the live state, to z ${d.qpos[2].toFixed(3)} at rest (the hazard)`);
+  check(drawnZ < z(0.5) - 1, `control: while a frame is drawn the simulation shows an earlier pose (z ${drawnZ.toFixed(3)})`);
+  check(Math.abs(d.qpos[2] - z(0.5)) < 1e-12 && Math.abs(d.qvel[2] - (10 - 9.81 * 0.5)) < 1e-12,
+    `between frames it holds the true state (z ${d.qpos[2].toFixed(4)}, v ${d.qvel[2].toFixed(3)})`);
   const shownBefore = pb.index;
   const n1 = pb.frames.length;
   runMotion(demo, { seconds: 0.5 });
   const after = demo.playback;
-  check(Math.abs(after.finalState.qpos[2] - z(1)) < 1e-6 && Math.abs(after.finalState.qvel[2] - (10 - 9.81)) < 1e-6,
-    `the appended motion starts where the first really ended: z(1) = ${after.finalState.qpos[2].toFixed(4)}, v = ${after.finalState.qvel[2].toFixed(4)}`);
+  check(Math.abs(d.qpos[2] - z(1)) < 1e-6 && Math.abs(d.qvel[2] - (10 - 9.81)) < 1e-6,
+    `the appended motion starts where the first really ended: z(1) = ${d.qpos[2].toFixed(4)}, v = ${d.qvel[2].toFixed(4)}`);
   const jump = Math.abs(after.frames[n1][2] - after.frames[n1 - 1][2]);
   check(jump < 0.1, `no jump where the motions meet in the recording (${(jump * 1000).toFixed(1)} mm in one frame)`);
   const monotone = after.frames.slice(0, -1).every((f, k) => after.frames[k + 1][2] >= f[2] - 1e-9);
@@ -434,18 +438,31 @@ console.log('run() and move_joints(): runMotion');
   check(okRun.steps === 20000 && MAX_MOTION_STEPS === 200000, 'control: 0.2 s at the same timestep runs all 20000 steps');
 }
 
-// What a script writes between two motions is kept, and a replay never loses it.
-// Review E (2026-12-11) measured the old rule, an unconditional restore of the last
-// motion's end state: run(.5); set_qvel(up 10 m/s); run(.5) ended at v -9.81 instead
-// of +5.10, and step(250) between two runs was thrown away while the clock kept it.
-console.log('state written between motions');
+// Who owns the state during a replay (motionRunner.js, since 2026-12-12): the render loop
+// borrows the simulation only while it draws a recorded pose, and gives it back before
+// the frame returns. So whatever runs between frames sees and writes the true state.
+// Review E (2026-12-11) measured an older rule, an unconditional restore of the last
+// motion's end state: run(.5); set_qvel(up 10 m/s); run(.5) ended at v -9.81 instead of
+// +5.10. A review on 2026-12-12 found the rule after it (leave the recorded pose in the
+// simulation, sync before each read and write) missing a sync at a save, after awaits,
+// and in five JS helpers.
+console.log('state during and between replays');
 {
   const up = `<mujoco><option integrator="RK4"/><worldbody>
     <body pos="0 0 5"><freejoint/><geom type="sphere" size="0.1" mass="1"/></body></worldbody></mujoco>`;
   const g = 9.81;
   const fresh = async () => { const [, d] = await load('up2', up); demo.playback = null; return d; };
   const near = (a, b, tol = 1e-6) => Math.abs(a - b) < tol;
-  const replay = (n) => { let t = 5000; for (let i = 0; i < n; i++, t += 1000 / 60) showReplayFrame(demo, advanceReplay(demo.playback, t).frame); };
+  // n frames of the render loop, as main.js draws them. Returns the poses it drew.
+  let clock = 5000;
+  const frames = (n, onDraw = () => {}) => {
+    const seen = [];
+    for (let i = 0; i < n; i++, clock += 1000 / 60) {
+      withReplayPose(demo, nextReplayPose(demo, clock), () => { seen.push([demo.simulation.qpos[2], demo.simulation.qvel[2]]); onDraw(); });
+    }
+    return seen;
+  };
+  const same = (a, b) => a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
 
   // One script: run(.5); set_qvel(up 10); run(.5). No frame runs inside a script.
   let d = await fresh();
@@ -457,14 +474,12 @@ console.log('state written between motions');
   check(near(d.qvel[2], 10 - g * 0.5) && near(d.qpos[2], z1 + 10 * 0.5 - g * 0.125),
     `set_qvel between two runs is kept: v ${d.qvel[2].toFixed(3)} (want ${(10 - g * 0.5).toFixed(3)}), z ${d.qpos[2].toFixed(3)} (want ${(z1 + 3.77375).toFixed(3)})`);
 
-  // set_qpos(z=100) then a short run.
+  // set_qpos(z=100) then a short run; step(250) between two runs.
   d = await fresh();
   runMotion(demo, { seconds: 0.5 });
   d.qpos[2] = 100; d.qvel.fill(0); d.forward();
   runMotion(demo, { seconds: 0.01 });
   check(near(d.qpos[2], 100 - g * 0.01 * 0.01 / 2), `set_qpos(z=100) then run(.01) starts at 100: z ${d.qpos[2].toFixed(5)}`);
-
-  // step(250) between two runs: one continuous 1.5 s fall.
   d = await fresh();
   runMotion(demo, { seconds: 0.5 });
   for (let i = 0; i < 250; i++) d.step();
@@ -472,34 +487,57 @@ console.log('state written between motions');
   check(near(d.qpos[2], 5 - g * 1.5 * 1.5 / 2) && near(d.qvel[2], -g * 1.5),
     `step(250) between two runs is kept: z ${d.qpos[2].toFixed(4)} = z(1.5) = ${(5 - g * 1.125).toFixed(4)}`);
 
-  // A write made after the motion, before the replay draws a frame, is what the replay
-  // keeps aside: the next motion and the replay's end both use it.
+  // Frames drawn between two reads (any await: asyncio.sleep, a network call, a save
+  // event): the simulation is bit-for-bit the true state before and after them.
   d = await fresh();
   runMotion(demo, { seconds: 0.5 });
-  const zw = d.qpos[2];
-  d.qvel[2] = 10; d.forward();
-  replay(10);
-  check(demo.playback.replaying && d.qvel[2] === 0, 'control: the replay has drawn frames, at rest, over the written state');
-  runMotion(demo, { seconds: 0.5 });
-  check(near(d.qvel[2], 10 - g * 0.5) && near(d.qpos[2], zw + 3.77375),
-    `a write the replay then drew over is still the start of the next motion (v ${d.qvel[2].toFixed(3)})`);
+  const before = { qpos: Float64Array.from(d.qpos), qvel: Float64Array.from(d.qvel) };
+  const seen = frames(12);
+  check(seen.every(([z, v]) => z > before.qpos[2] + 1e-3 && v === 0),
+    `control: all 12 frames drew an earlier pose at rest (z ${seen[0][0].toFixed(3)} .. ${seen.at(-1)[0].toFixed(3)})`);
+  check(same(d.qpos, before.qpos) && same(d.qvel, before.qvel) && demo.playback.borrowed === null,
+    'between frames the simulation holds the true state, bit for bit, with nothing borrowed');
+  check(syncPlayback(demo) === false, 'so a sync between frames has nothing to give back');
 
-  // A second script starting mid-replay: syncPlayback at its start gives it the true
-  // state, so reads are right and its writes land on it, not on a recorded pose.
+  // A read-modify-write after frames (set_joint reads get_qpos, then writes it all).
+  const q = Float64Array.from(d.qpos); q[0] = 0.3;
+  d.qpos.set(q); d.forward();
+  frames(5);
+  check(near(d.qpos[0], 0.3) && near(d.qpos[2], before.qpos[2]) && near(d.qvel[2], before.qvel[2]),
+    `a write between frames survives later frames (x ${d.qpos[0]}, z ${d.qpos[2].toFixed(4)})`);
+
+  // Stepping between frames (the Meta-World helpers, step()) advances the true state.
+  for (let i = 0; i < 250; i++) d.step();
+  frames(3);
+  check(near(d.qpos[2], 5 - g * 1.0 * 1.0 / 2, 1e-5), `250 steps between frames are kept: z ${d.qpos[2].toFixed(4)} = z(1)`);
+
+  // A draw that throws still gives the state back.
+  const z0 = d.qpos[2];
+  let threw = false;
+  try { withReplayPose(demo, heldReplayFrame(demo.playback), () => { throw new Error('render fault'); }); } catch (_) { threw = true; }
+  check(threw && d.qpos[2] === z0 && demo.playback.borrowed === null, 'a draw that throws still leaves the true state live');
+
+  // Dropping a playback at any moment (a new room, a snapshot) loses nothing.
+  demo.playback = null;
+  check(d.qpos[2] === z0, 'a playback dropped without endPlayback leaves the true state');
+
+  // The replay runs out: the last frames, then the true state, and the playback is gone.
+  d = await fresh();
+  runMotion(demo, { seconds: 0.2 });
+  d.qvel[2] = 3; d.forward();                     // written after the motion
+  const end = { z: d.qpos[2] };
+  frames(60);
+  check(demo.playback === null && d.qvel[2] === 3 && d.qpos[2] === end.z, 'the replay ends on the true state, with the later write');
+
+  // A paused replay keeps showing where it got to, and the first frame shows before any
+  // is due (not the motion's end).
   d = await fresh();
   runMotion(demo, { seconds: 0.5 });
-  replay(10);
-  const shown = d.qpos[2];
-  check(shown > -g * 0.125 + 5 + 1e-3, `control: mid-replay the simulation shows an earlier pose (z ${shown.toFixed(3)})`);
-  check(syncPlayback(demo) === true && near(d.qpos[2], 5 - g * 0.125) && near(d.qvel[2], -g * 0.5),
-    `a script starting mid-replay reads the true state (z ${d.qpos[2].toFixed(4)}, v ${d.qvel[2].toFixed(3)})`);
-  check(syncPlayback(demo) === false, 'and a second sync is a no-op');
-  d.qpos[2] = 100; d.forward();                   // set_qpos in the new script
-  runMotion(demo, { seconds: 0.01 });
-  check(d.qpos[2] > 99.9, `its set_qpos(z=100) then run(.01) starts at 100 (z ${d.qpos[2].toFixed(3)})`);
-  replay(3);
-  endPlayback(demo);
-  check(d.qpos[2] > 99.9 && demo.playback === null, `and the replay ends on that state, not the first script's (z ${d.qpos[2].toFixed(3)})`);
+  const first = nextReplayPose(demo, 9e9);        // a new playback: nothing due yet
+  check(first === demo.playback.frames[0], 'before the first frame is due, the first frame is drawn, not the end');
+  frames(10);
+  const held = heldReplayFrame(demo.playback);
+  check(held === demo.playback.frames[demo.playback.index - 1], `a pause holds the last frame shown (frame ${demo.playback.index})`);
 
   // skip_playback() after a write keeps the write.
   d = await fresh();
@@ -507,29 +545,31 @@ console.log('state written between motions');
   d.qvel[2] = 3; d.forward();
   check(endPlayback(demo) === true && d.qvel[2] === 3, 'skip_playback() right after set_qvel keeps the written velocity');
 
-  // trueState: the kept state while a replay frame is live, else the live one, as copies.
+  // trueState: the true state, as copies, even if asked from inside a draw.
   d = await fresh();
   runMotion(demo, { seconds: 0.5 });
   const tsLive = trueState(demo);
-  replay(5);
-  const tsReplay = trueState(demo);
-  check(near(tsLive.qpos[2], 5 - g * 0.125) && near(tsReplay.qpos[2], 5 - g * 0.125) && tsReplay.qpos !== demo.playback.finalState.qpos
-    && tsLive.qpos !== d.qpos, 'trueState is the true pose before and during the replay, and always a copy');
+  let tsDraw = null;
+  frames(1, () => { tsDraw = trueState(demo); });
+  check(near(tsLive.qpos[2], 5 - g * 0.125) && near(tsDraw.qpos[2], 5 - g * 0.125) && tsLive.qpos !== d.qpos,
+    'trueState is the true pose outside and inside a draw, and always a copy');
 
-  // Every site that writes or reads the state around a replay goes through these.
+  // The places that matter go through these functions.
   const pySrc = fs.readFileSync(new URL('../examples/pythonIntegration.js', import.meta.url), 'utf8');
   const bridgeSrc = fs.readFileSync(new URL('../examples/utils/ParentBridge.js', import.meta.url), 'utf8');
   const exportSrc = fs.readFileSync(new URL('../examples/utils/sceneExport.js', import.meta.url), 'utf8');
-  const body = (src, start) => { const i = src.indexOf(start); return i < 0 ? '' : src.slice(i, src.indexOf('\n        };', i)); };
-  for (const w of ['window.setQpos = ', 'window.setQvel = ', 'window.stepSimulation = ', 'window.resetKeyframe = ']) {
-    check(/syncPlayback\(demo\)/.test(body(pySrc, w)), `${w.trim().replace(' =', '')} takes the true state back first`);
-  }
-  check(/syncPlayback\(demo\)/.test(body(pySrc, 'window.robospaceNextFrame = ')), 'yield_control resumes on the true state');
+  const runnerSrc = fs.readFileSync(new URL('../examples/utils/motionRunner.js', import.meta.url), 'utf8');
+  check(/const pose = nextReplayPose\(this, timeMS\)/.test(mainSrc) && /withReplayPose\(this, pose, \(\) => \{/.test(mainSrc)
+    && !/showReplayFrame|qvel\.fill\(0\)|advanceReplay\(/.test(mainSrc), 'the render loop borrows only through nextReplayPose and withReplayPose');
+  check((runnerSrc.match(/showReplayFrame\(demo, pose\)/g) || []).length === 1, 'and the only call that borrows is inside withReplayPose');
+  check(/heldReplayFrame\(this\.playback\)/.test(mainSrc) && /if \(this\.playback\) endPlayback\(this\)/.test(mainSrc),
+    'a paused replay holds its frame, and a drag ends it first');
   check(/window\.robospaceSkipPlayback = \(\) => endPlayback\(demo\)/.test(pySrc), 'skip_playback() ends through endPlayback');
-  check(/syncPlayback\(window\._roboDemo\);\s*await window\.pyodide\.runPythonAsync\(code\)/.test(pySrc), 'a script starts on the true state');
-  check(/if \(q\) showReplayFrame\(this, q\)/.test(mainSrc) && /if \(done\) endPlayback\(this\)/.test(mainSrc)
-    && !/simulation\.qvel\.fill\(0\)/.test(mainSrc), 'the render loop replays and ends through the shared functions only');
-  check(/trueState\(this\.demo\)/.test(bridgeSrc) && /trueState\(demo\)/.test(exportSrc), 'READ_SCENE and export_scene() report the true state');
+  const saveBody = bridgeSrc.slice(bridgeSrc.indexOf('_serializeSim() {'), bridgeSrc.indexOf('async applySnapshot'));
+  check(/trueState\(this\.demo\)/.test(saveBody) && !/sim\.qpos/.test(saveBody), 'a save stores the true state');
+  check(/trueState\(demo\)/.test(exportSrc), 'export_scene() reports the true state');
+  check(/if \(demo\.playback && typeof demo\._syncTransforms === 'function'\) demo\._syncTransforms\(\);\s*return demo\.cameraViewer\.captureImage/.test(pySrc),
+    'camera_image() during a replay poses the bodies from the true state');
 }
 
 // ─── 6. friction on an incline ──────────────────────────────────────────────────
