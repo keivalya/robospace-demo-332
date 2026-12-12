@@ -147,6 +147,58 @@ pass.**
 | checker period, per-object floor (px) | 57 | 56 | 57 | 57 |
 | G3 luma8 shift: native / browser | 34.0 / 26.8 | | | |
 
+## Teaching overlays are screen only
+
+The contact, centre-of-mass, joint-axis and frame overlays (`visualize()`,
+[`teaching-overlays.md`](teaching-overlays.md)) are on three.js layer 1. Only the main
+camera enables that layer. `CameraViewer`'s camera keeps layer 0 alone, so a capture is
+the same bytes with the overlays on and off: `npm run test:browser:overlays` compares
+them. **Never enable layer 1 on the capture camera.** `test:visualizers` scans for it.
+
+## Synthetic cameras are aimed from the previous capture
+
+Found 2026-12-12, while checking captures during a replay. It is **not fixed**, because
+the fix changes policy images and needs a board run first.
+
+A robot with no camera of its own gets three synthetic ones: `front_camera`,
+`overhead_camera` and `gripper_camera` (`CameraViewer._updateVirtualCamera`). They are
+what the Panda VLA loop sees, which captures the front and gripper cameras alternately.
+Meta-World uses its MJCF camera `corner4`, which takes the other path and is unaffected.
+
+The cause is in three r150's `Object3D.lookAt`:
+1. After the first capture, the capture camera has `matrixAutoUpdate = false`.
+2. `lookAt` calls `updateWorldMatrix`, which recomputes the matrix only when
+   `matrixAutoUpdate` is on. So `matrixWorld` still holds the previous capture's
+   position.
+3. `lookAt` takes the camera's position from `matrixWorld`. It therefore computes the
+   rotation that aims from the **previous** capture's position at the new target.
+4. `updateMatrix()` then puts the new position together with that rotation.
+
+So each capture is aimed from wherever the last one stood:
+- the first capture after the robot or the framing moves differs from the second;
+- alternating cameras, each image is aimed from the other camera's position.
+
+Measured on UR5e at 256×256, as the mean absolute difference out of 255 between a
+capture taken after itself and one taken after the other camera:
+
+| Camera | Mean difference |
+|---|---|
+| front | 31.7 |
+| gripper | 36.4 |
+
+In the second case the front image shows almost none of the robot, and the gripper image
+shows a wall. The same lag is on `main` (`61bda86`). Ruled out as the cause: shadows, the
+headlight and the studio shadow refit, each turned off in turn.
+
+The fix is one line in `_updateVirtualCamera`: set `matrixAutoUpdate = true` (or call
+`updateMatrixWorld()` after setting the position) before `lookAt`. Doing so in a probe
+made the first capture after a move equal to the later ones. It changes what the Panda
+policy sees, possibly for the better, since the policy was trained on MuJoCo's own
+renderer, which has no such lag. Measure it on the board before shipping.
+
+`test:browser:replay` compares the second of two captures, so this defect cannot make
+its check pass or fail.
+
 ## Known differences from native MuJoCo
 
 These are measured or seen, not fixed. Each would change policy images.
@@ -161,6 +213,7 @@ These are measured or seen, not fixed. Each would change policy images.
 | Box, sphere and cylinder textures use three's per-face UVs; MuJoCo maps 2D textures in object space | both | rare in Menagerie (meshes carry their own UVs) and in Meta-World (cube textures); not yet measured |
 | No specular term from the headlight | `mujoco` | worth 0.3 of 255 on the board's signature (CameraViewer.js) |
 | `skybox` textures are not drawn | both | not implemented |
+| A synthetic camera (`front_camera`, `gripper_camera`, `overhead_camera`) is aimed from the previous capture's position | both | see "Synthetic cameras are aimed from the previous capture"; the fix changes Panda policy images, so it needs a board run |
 
 On the fixture, the capture against native is 110/255 mean absolute difference for the
 per-object floor and 79/255 for the per-metre one (2026-12-11). Most of it is the background

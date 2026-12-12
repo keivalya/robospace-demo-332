@@ -10,11 +10,13 @@ import { ParentBridge } from './utils/ParentBridge.js';
 import { applyLabTargetMarker } from './utils/labTargetMarker.js';
 import { mujocoLogHooks } from './utils/mujocoLog.js';
 import { SimClock } from './utils/simClock.js';
-import { RealTimeMeter, stepFrame, advanceReplay, holdReplay, readoutText } from './utils/realTime.js';
-import { showReplayFrame, endPlayback } from './utils/motionRunner.js';
+import { RealTimeMeter, stepFrame, holdReplay, readoutText } from './utils/realTime.js';
+import { endPlayback, heldReplayFrame, nextReplayPose, withReplayPose } from './utils/motionRunner.js';
 import { finishSceneLoad, restoreSpawnState, recipeFor } from './utils/spawnState.js';
 import { stagePathFor } from './utils/stageScene.js';
 import { RenderProfiles } from './utils/renderProfile.js';
+import { Visualizers } from './utils/visualizers.js';
+import { PLOT_SOURCES, checkPlotSource, plotLabels, plotContext, framePlotValues } from './utils/plotSources.js';
 import {
   emitAnalytics, attachAnalyticsSink, flushAnalytics, dropAnalyticsQueue,
   browserLabel, classifyWasmError, wasmResourceTiming, sceneLabel, megabytes,
@@ -405,6 +407,15 @@ export class RoboSpaceDemo {
     this.fileUploadManager = new FileUploadManager(this.mujoco, this);
 
     this.livePlotter = new LivePlotter();
+    this.plotSource = 'joints';
+    this._plotJointLabels = [];
+    this._plotContext = null;
+    this.livePlotter.setSources(Object.entries(PLOT_SOURCES).map(([k, label]) => [k, k === 'joints' ? 'Joints (0–7)' : label]),
+      this.plotSource, (name) => this.setPlotSource(name));
+    // Teaching overlays (utils/visualizers.js). On their own three.js layer, which only
+    // this camera sees: camera images and the picture-in-picture never show them.
+    this.visualizers = new Visualizers(THREE, this.scene, this.camera, { mujoco: this.mujoco });
+    this._wireOverlayMenu();
     this.cameraViewer = new CameraViewer(this.container);
     this.cameraViewer.renderProfiles = this.renderProfiles;
 
@@ -813,6 +824,78 @@ export class RoboSpaceDemo {
    * wherever the model file happens to put it: pal_tiago's base 0.96 m above the floor.
    * That is still the fallback when there is no record for the live model.
    */
+  /** What the live plot shows: 'joints', 'energy' or 'contact_force' (plotSources.js). */
+  setPlotSource(name) {
+    checkPlotSource(name);
+    this.plotSource = name;
+    if (this.livePlotter) {
+      this.livePlotter.clear();
+      const ctx = this._plotContext && this._plotContext.model === this.model ? this._plotContext : null;
+      this.livePlotter.setLabels(plotLabels(name, this._plotJointLabels, ctx));
+      this.livePlotter.showSource(name);
+    }
+    return name;
+  }
+
+  // The toolbar's Show button opens four checkboxes, which follow visualize() too.
+  // Wired here, not in setupToolbar(), which runs before the visualizers exist.
+  _wireOverlayMenu() {
+    const overlayBtn = document.getElementById('overlay-toggle-button');
+    const overlayMenu = document.getElementById('overlay-menu');
+    if (!overlayBtn || !overlayMenu || !this.visualizers) return;
+    const boxes = [...overlayMenu.querySelectorAll('input[data-visualizer]')];
+    const reflect = (state) => {
+      for (const box of boxes) box.checked = !!state[box.dataset.visualizer];
+      overlayBtn.classList.toggle('active', Object.values(state).some(Boolean));
+    };
+    overlayBtn.addEventListener('click', () => {
+      overlayMenu.hidden = !overlayMenu.hidden;
+      overlayBtn.setAttribute('aria-expanded', String(!overlayMenu.hidden));
+    });
+    for (const box of boxes) {
+      box.addEventListener('change', () => this.visualizers.set({ [box.dataset.visualizer]: box.checked }));
+    }
+    this.visualizers.onChange(reflect);
+    reflect(this.visualizers.state);
+  }
+
+  /** Shows or hides the live plot, keeping the toolbar button in step. */
+  setPlotVisible(on) {
+    if (!this.livePlotter) return false;
+    if (on) this.livePlotter.show(); else this.livePlotter.hide();
+    document.getElementById('plot-toggle-button')?.classList.toggle('active', !!this.livePlotter.visible);
+    return !!this.livePlotter.visible;
+  }
+
+  // Overlays are drawn after the bodies are posed. A failure turns them off rather than
+  // counting as a render fault, three of which would pause the simulation.
+  _drawOverlays() {
+    if (!this.visualizers) return;
+    try {
+      this.visualizers.update(this.model, this.simulation);
+    } catch (e) {
+      console.warn('[robospace] overlays turned off after an error:', e);
+      this.visualizers.set({ contacts: false, com: false, joint_axes: false, frames: false });
+    }
+  }
+
+  // Energy and contact force are sampled once per drawn frame, and only while stepping
+  // live (plotSources.js says why).
+  _sampleFramePlot() {
+    if (this.plotSource === 'joints' || !this.livePlotter?.visible) return;
+    try {
+      if (!this._plotContext || this._plotContext.model !== this.model) {
+        this._plotContext = plotContext(this.model, this.simulation);
+        this.livePlotter.setLabels(plotLabels(this.plotSource, this._plotJointLabels, this._plotContext));
+      }
+      const values = framePlotValues(this.plotSource, this.mujoco, this.model, this.simulation, this._plotContext);
+      if (values) this.livePlotter.sample(values);
+    } catch (e) {
+      console.warn('[robospace] plot back to joints after an error:', e);
+      this.setPlotSource('joints');
+    }
+  }
+
   resetToSpawn() {
     if (!this.simulation) return false;
     this.playback = null;
@@ -833,8 +916,13 @@ export class RoboSpaceDemo {
         const raw  = decoder.decode(this.model.names.subarray(addr));
         labels.push(raw.split('\0')[0] || `j${i}`);
       }
-      this.livePlotter.setLabels(labels);
+      this._plotJointLabels = labels;
+      this._plotContext = null;          // rebuilt for the new model on first use
+      this.livePlotter.clear();
+      this.livePlotter.setLabels(plotLabels(this.plotSource, labels));
     }
+    // Which bodies are the room, and how big to draw, for the new model.
+    try { this.visualizers?.onSceneLoaded(this.model, this.simulation); } catch (e) { console.warn('[robospace] overlays:', e); }
 
     // If the model has keyframes, reset to keyframe 0 on initial load to hold steady home pose
     if (this.model && this.model.nkey > 0 && this.simulation) {
@@ -1254,6 +1342,7 @@ export class RoboSpaceDemo {
     if (this.renderer) {
       this.renderer.setAnimationLoop(null);
     }
+    try { this.visualizers?.dispose(); } catch (_) { /* already gone */ }
   }
 
   _onRenderFault(err) {
@@ -1325,23 +1414,15 @@ export class RoboSpaceDemo {
     // how the user sees the motion that got there. Stepping as well would race it.
     if (!this.params["paused"] && this.playback) {
       // Placed by simulated time, not one recorded frame per rendered frame: that ran
-      // at 2x on a 120 Hz display and crawled on a slow one.
-      const { frame: q, done } = advanceReplay(this.playback, timeMS);
-      // Kinematic, not re-simulated: the pose with qvel zeroed. The first write keeps the
-      // true state aside (motionRunner.js says who owns the live state during a replay).
-      if (q) showReplayFrame(this, q);
-      // Restore the true dynamic state the script actually left behind, so anything read
-      // after playback matches what the script computed.
-      if (done) endPlayback(this);
+      // at 2x on a 120 Hz display and crawled on a slow one. Kinematic, not re-simulated:
+      // the pose with qvel zeroed, borrowed for this draw only (motionRunner.js). Once the
+      // last frame is shown the playback ends and the true state is drawn.
+      const pose = nextReplayPose(this, timeMS);
       // Replay frames are not debt either: whatever ends the replay (its last frame,
       // skip_playback, a Reset), the next stepping frame resyncs instead of bursting.
       this.mujoco_time = 0;
       this._sampleRealTime(timeMS, false);
-      this._syncTransforms();
-      this.renderer.render(this.scene, this.camera);
-      if (this.cameraViewer) {
-        this.cameraViewer.render(this.renderer, this.scene, this.simulation, this.model);
-      }
+      this._drawFrame(pose);
       this._releaseFrameWaiters();
       return;
     }
@@ -1395,7 +1476,7 @@ export class RoboSpaceDemo {
         this.simClock.advance(1, timestep);
 
         // Feed live plotter (first 8 qpos values)
-        if (this.livePlotter) {
+        if (this.livePlotter && this.plotSource === 'joints') {
           this.livePlotter.sample(Array.from(this.simulation.qpos).slice(0, 8));
         }
       };
@@ -1406,6 +1487,7 @@ export class RoboSpaceDemo {
       this._loopSimSeconds += stepped.steps * timestep;
       if ((this._frameCount & 63) === 0) this._checkFinite();
       this._sampleRealTime(timeMS, true);
+      if (stepped.steps > 0) this._sampleFramePlot();
 
     } else if (this.params["paused"]) {
       this._sampleRealTime(timeMS, false);
@@ -1415,6 +1497,9 @@ export class RoboSpaceDemo {
       this.dragStateManager.update(); // Update the world-space force origin
       const b = this._validDragBody();
       if (b > 0) {
+        // A drag acts on the true state, so a paused replay ends first: dragging a
+        // recorded pose that the replay then overwrites would be lost.
+        if (this.playback) endPlayback(this);
         getPosition(this.simulation.xpos, b, this.tmpVec, false); // Get raw coordinate from MuJoCo
         getQuaternion(this.simulation.xquat, b, this.tmpQuat, false); // Get raw coordinate from MuJoCo
 
@@ -1447,14 +1532,25 @@ export class RoboSpaceDemo {
       this.simulation.forward();
     }
 
-    this._syncTransforms();
-
-    // Render!
-    this.renderer.render(this.scene, this.camera);
-    if (this.cameraViewer) {
-      this.cameraViewer.render(this.renderer, this.scene, this.simulation, this.model);
-    }
+    // A replay paused partway keeps showing where it got to.
+    this._drawFrame(this.params.paused && this.playback ? heldReplayFrame(this.playback) : null);
     this._releaseFrameWaiters();
+  }
+
+  /**
+   * Poses the bodies and draws the screen and the camera picture-in-picture. With a
+   * recorded pose, the simulation is borrowed for the draw and given back before this
+   * returns, whatever happens (motionRunner.js).
+   */
+  _drawFrame(pose) {
+    withReplayPose(this, pose, () => {
+      this._syncTransforms();
+      this._drawOverlays();
+      this.renderer.render(this.scene, this.camera);
+      if (this.cameraViewer) {
+        this.cameraViewer.render(this.renderer, this.scene, this.simulation, this.model);
+      }
+    });
   }
 
   /** Copies MuJoCo's poses onto the three.js objects. Shared by the stepping path and

@@ -110,7 +110,9 @@ body.lab-mode #main-split { top: 0; }
 body.lab-mode #lab-view-toggle { display: block !important; }
 body.lab-mode #viewport-overlays .overlay-button { font-size: 12px; padding: 6px 9px; }
 body.lab-mode:not(.lab-view-open) #camera-toggle-button,
-body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
+body.lab-mode:not(.lab-view-open) #plot-toggle-button,
+body.lab-mode:not(.lab-view-open) #overlay-toggle-button,
+body.lab-mode:not(.lab-view-open) #overlay-menu { display: none; }
 
 .toolbar-section {
     display: flex;
@@ -262,10 +264,48 @@ body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
     border-color: #3a3a44;
 }
 
+/* Opaque, because the rooms are light: a translucent tint over a white worktop left
+   pale text on pale blue. White on #1d4ed8 is 6.7:1. */
 .overlay-button.active {
-    background: rgba(59, 130, 246, 0.18);
-    border-color: rgba(59, 130, 246, 0.6);
-    color: #e0ecff;
+    background: rgba(29, 78, 216, 0.92);
+    border-color: rgba(147, 197, 253, 0.7);
+    color: #ffffff;
+}
+.overlay-button.active:hover { background: rgba(30, 64, 175, 0.95); }
+
+/* Overlay checkboxes, under the Show button */
+.overlay-menu {
+    pointer-events: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 8px;
+    background: rgba(25, 25, 30, 0.92);
+    border: 1px solid #2e2e36;
+    border-radius: 8px;
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+    font-size: 12px;
+    color: #e5e5e5;
+}
+.overlay-menu[hidden] { display: none; }
+.overlay-menu label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 2px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.overlay-menu input { margin: 0; accent-color: #3b82f6; }
+
+#live-plot-source {
+    background: #1b1b22;
+    color: #cfcfd4;
+    border: 1px solid #2e2e36;
+    border-radius: 5px;
+    font-size: 11px;
+    padding: 2px 4px;
 }
 
 /* Simulation footer (bottom-left of viewport) */

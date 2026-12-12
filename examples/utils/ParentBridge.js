@@ -657,13 +657,17 @@ export class ParentBridge {
       return out;
     };
 
-    // Synchronous motion queues kinematic replay frames; the true post-script state is
-    // live until the replay draws one, then kept in playback.finalState (trueState, in
-    // motionRunner.js). Sample the trajectory (up to 64 evenly spaced frames) and the
-    // exact final pose, then restore sim.qpos so ongoing replay is untouched.
+    // Synchronous motion queues kinematic replay frames; the simulation holds the true
+    // post-script state (motionRunner.js). Sample the trajectory (up to 64 evenly spaced
+    // frames) and the exact final pose, then restore sim.qpos so ongoing replay is
+    // untouched. Only this script's frames: a script started while the last one's motion
+    // was still replaying appends to that recording, and its report must not claim the
+    // earlier script's path (labs grade on it). The Run handler notes where it started.
     const playback = this.demo?.playback;
     const finalQpos = playback ? trueState(this.demo)?.qpos : null;
-    const frames = Array.isArray(playback?.frames) ? playback.frames : null;
+    const runStart = this.demo?.runStart;
+    const ownFrom = playback && runStart && runStart.playback === playback ? runStart.frames : 0;
+    const frames = Array.isArray(playback?.frames) ? playback.frames.slice(ownFrom) : null;
     const canRestoreQpos = Boolean(sim.qpos && typeof sim.qpos.set === 'function');
     let savedQpos = null;
     try {
@@ -710,7 +714,10 @@ export class ParentBridge {
       if (savedQpos && sim.qpos) {
         try {
           sim.qpos.set(savedQpos);
-          if (typeof sim.kinematics === 'function') sim.kinematics();
+          // All derived quantities, not just poses: contacts and sensors read after this
+          // must describe the true state too. forward() does not change a trajectory.
+          if (typeof sim.forward === 'function') sim.forward();
+          else if (typeof sim.kinematics === 'function') sim.kinematics();
         } catch (_) {}
       }
     }
@@ -830,9 +837,12 @@ export class ParentBridge {
     const sim = this.demo?.simulation;
     if (!sim) return null;
     const safeArr = (a) => (a && a.length != null) ? Array.from(a) : null;
+    // The true state, never a replayed pose: an autosave lands about 4 s after Run, often
+    // mid-replay, and once stored a mid-motion pose with every velocity zero.
+    const real = trueState(this.demo);
     return {
-      qpos: safeArr(sim.qpos),
-      qvel: safeArr(sim.qvel),
+      qpos: safeArr(real?.qpos),
+      qvel: safeArr(real?.qvel),
       ctrl: safeArr(sim.ctrl),
     };
   }

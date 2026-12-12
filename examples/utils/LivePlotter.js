@@ -1,4 +1,4 @@
-// LivePlotter.js — lightweight canvas-based oscilloscope for joint data
+// LivePlotter.js — lightweight canvas-based oscilloscope: joints, energy or contact force
 // Shows up to MAX_TRACES signals scrolling left over a fixed time window.
 
 const MAX_TRACES  = 8;   // max joints plotted at once
@@ -7,6 +7,22 @@ const COLORS = [
   '#0a7fff', '#ff5f5f', '#4dff91', '#ffd700',
   '#ff8c00', '#bf7fff', '#00e5ff', '#ff69b4',
 ];
+
+const LABEL_GAP = 12;     // px between label baselines, for 10 px text
+
+/**
+ * Moves label baselines apart, in place, so consecutive ones are at least `gap` apart
+ * and none is below `bottom`, keeping each as near its own trace as that allows.
+ */
+export function spreadLabels(tags, gap, bottom) {
+  tags.sort((a, b) => a.y - b.y);
+  for (let i = 1; i < tags.length; i++) tags[i].y = Math.max(tags[i].y, tags[i - 1].y + gap);
+  for (let i = tags.length - 1; i >= 0; i--) {
+    const limit = i === tags.length - 1 ? bottom : tags[i + 1].y - gap;
+    tags[i].y = Math.min(tags[i].y, limit);
+  }
+  return tags;
+}
 
 export class LivePlotter {
   constructor() {
@@ -49,6 +65,36 @@ export class LivePlotter {
   /** Update signal labels shown in the legend. */
   setLabels(labels) {
     this._labels = labels ? labels.slice(0, MAX_TRACES) : [];
+  }
+
+  /** Drops the history, so a new signal does not draw on the end of the old one. */
+  clear() {
+    this._data = [];
+    this._head = 0;
+    this._count = 0;
+    this._dirty = true;
+  }
+
+  /**
+   * The sources the header's picker offers, as [[value, label], ...], and the one shown.
+   * `onPick(value)` runs when the user picks another.
+   */
+  setSources(options, current, onPick) {
+    const sel = this._sourceSelect;
+    if (!sel) return;
+    sel.replaceChildren(...options.map(([value, label]) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = label;
+      return o;
+    }));
+    sel.value = current;
+    this._onPick = onPick;
+  }
+
+  /** Shows `value` as the picked source without calling back (a change from Python). */
+  showSource(value) {
+    if (this._sourceSelect) this._sourceSelect.value = value;
   }
 
   show() { this._panel.style.display = 'flex'; this._visible = true;  this._scheduleRedraw(); }
@@ -130,15 +176,22 @@ export class LivePlotter {
         else         ctx.lineTo(x, y);
       }
       ctx.stroke();
+    }
 
-      // Value label at right edge
-      const lastSlot = (this._head - 1 + HISTORY_LEN) % HISTORY_LEN;
-      const lastVal  = this._data[t][lastSlot];
-      const lastY    = H - ((lastVal - yLo) / (yHi - yLo)) * H;
-      ctx.fillStyle  = COLORS[t % COLORS.length];
-      ctx.font       = '10px monospace';
-      const label    = this._labels[t] || `j${t}`;
-      ctx.fillText(`${label}: ${lastVal.toFixed(3)}`, 4, Math.max(12, Math.min(H - 4, lastY - 2)));
+    // A label per trace, beside its latest value, pushed apart so none overprint:
+    // energy's total and potential are often within a pixel of each other.
+    const lastSlot = (this._head - 1 + HISTORY_LEN) % HISTORY_LEN;
+    const tags = [];
+    for (let t = 0; t < n; t++) {
+      const v = this._data[t][lastSlot];
+      const y = H - ((v - yLo) / (yHi - yLo)) * H - 2;
+      tags.push({ t, v, y: Math.max(LABEL_GAP, Math.min(H - 4, y)) });
+    }
+    spreadLabels(tags, LABEL_GAP, H - 4);
+    ctx.font = '10px monospace';
+    for (const { t, v, y } of tags) {
+      ctx.fillStyle = COLORS[t % COLORS.length];
+      ctx.fillText(`${this._labels[t] || `j${t}`}: ${v.toFixed(3)}`, 4, y);
     }
   }
 
@@ -148,9 +201,11 @@ export class LivePlotter {
     panel.style.display = 'none';
     panel.innerHTML = `
       <div id="live-plot-header">
-        <span>Live Joint Plot</span>
+        <span>Live plot</span>
         <div style="display:flex;gap:6px;align-items:center">
-          <label style="font-size:11px;color:#aaa">Joints (0–${MAX_TRACES - 1})</label>
+          <select id="live-plot-source" aria-label="What to plot">
+            <option value="joints">Joints (0–${MAX_TRACES - 1})</option>
+          </select>
           <button id="live-plot-close" title="Close plot">✕</button>
         </div>
       </div>
@@ -163,6 +218,11 @@ export class LivePlotter {
     this._ctx    = this._canvas.getContext('2d');
 
     panel.querySelector('#live-plot-close').addEventListener('click', () => this.hide());
+    this._sourceSelect = panel.querySelector('#live-plot-source');
+    this._onPick = null;
+    this._sourceSelect.addEventListener('change', () => {
+      if (typeof this._onPick === 'function') this._onPick(this._sourceSelect.value);
+    });
 
     // Resize canvas to match its CSS layout size
     const ro = new ResizeObserver(() => this._resizeCanvas());

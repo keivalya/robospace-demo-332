@@ -43,6 +43,7 @@
     "test:health": "node --import ./test/register.mjs test/scene-health.test.mjs",
     "test:stage": "node --import ./test/register.mjs test/stage-scene.test.mjs",
     "test:physics-options": "node --import ./test/register.mjs test/physics-options.test.mjs",
+    "test:visualizers": "node --import ./test/register.mjs test/visualizers.test.mjs",
     "test:render-profile": "node test/render-profile.test.mjs",
     "test:export": "node --import ./test/register.mjs test/scene-export.test.mjs",
     "profiles": "node --import ./test/register.mjs tools/gen-robot-profiles.mjs",
@@ -50,6 +51,7 @@
     "render:parity": "node tools/render/parity.mjs",
     "test:browser:switch": "node tools/browser/switch-fuzz.mjs",
     "test:browser:replay": "node tools/browser/replay-state.mjs",
+    "test:browser:overlays": "node tools/browser/overlays.mjs",
     "thumbnails": "node tools/thumbnails/build.mjs"
   },
   "repository": {

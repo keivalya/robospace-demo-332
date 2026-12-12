@@ -151,15 +151,22 @@
         <div id="appbody">
             <!-- canvas injected by main.js -->
             <div id="viewport-overlays">
-                <button type="button" id="lab-view-toggle" class="overlay-button" aria-expanded="false" aria-controls="camera-toggle-button plot-toggle-button" style="display:none">View</button>
+                <button type="button" id="lab-view-toggle" class="overlay-button" aria-expanded="false" aria-controls="camera-toggle-button plot-toggle-button overlay-toggle-button" style="display:none">View</button>
                 <button id="camera-toggle-button" class="overlay-button" title="Toggle robot camera feed">📷 Camera</button>
-                <button id="plot-toggle-button" class="overlay-button" title="Toggle live joint plot">📈 Plot</button>
+                <button id="plot-toggle-button" class="overlay-button" title="Toggle the live plot: joints, energy or contact force">📈 Plot</button>
+                <button type="button" id="overlay-toggle-button" class="overlay-button" aria-expanded="false" aria-controls="overlay-menu" title="Draw contacts, centre of mass, joint axes and body frames over the scene (never in camera images)">◎ Show</button>
+                <div id="overlay-menu" class="overlay-menu" role="group" aria-label="Overlays" hidden>
+                    <label><input type="checkbox" data-visualizer="contacts"> Contacts and forces</label>
+                    <label><input type="checkbox" data-visualizer="com"> Centre of mass</label>
+                    <label><input type="checkbox" data-visualizer="joint_axes"> Joint axes</label>
+                    <label><input type="checkbox" data-visualizer="frames"> Body frames</label>
+                </div>
             </div>
             <div id="sim-footer">
                 <button id="pause-button" class="sim-control" title="Pause/Play (Space)" aria-label="Pause or play simulation">⏸</button>
                 <button id="reset-button" class="sim-control" title="Reset robot (R)" aria-label="Reset robot">↺</button>
             </div>
-            <script type="module" src="./examples/main.js?v=75"></script>
+            <script type="module" src="./examples/main.js?v=76"></script>
         </div>
 
         <!-- Vertical divider -->
