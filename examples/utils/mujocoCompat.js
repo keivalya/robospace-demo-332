@@ -51,7 +51,7 @@ const MJ_LIGHT_DIRECTIONAL = 1;
  * `memory_view<bool>` is simply not a registered embind type in the published
  * module, so the getter cannot marshal it. Int32 and Float64 arrays are fine.
  * Confirmed for jnt_limited, actuator_ctrllimited, actuator_forcelimited,
- * tendon_limited, light_castshadow, light_active and eq_active0 — an upstream
+ * tendon_limited, light_castshadow, light_active, eq_active0 and mat_texuniform — an upstream
  * bug, not a rename, and one the vendored build did not have.
  *
  * The per-element accessors marshal correctly (`model.jnt(0).limited === true`),
@@ -71,6 +71,7 @@ const BOOL_ARRAY_FIELDS = {
   light_castshadow: ['light', 'nlight', 'castshadow'],
   light_active: ['light', 'nlight', 'active'],
   eq_active0: ['eq', 'neq', 'active0'],
+  mat_texuniform: ['mat', 'nmat', 'texuniform'],
 };
 
 /** The MjData fields rs-demo reads, plus the rest, discovered once from the prototype. */

@@ -188,6 +188,38 @@ await env.clear();
 check(demo.params.scene === 'custom_scenes/upload_arm/scene.xml' && !env.active, 'None returns the upload to its own scene');
 check(!FS.analyzePath('/working/custom_scenes/upload_arm/robospace_environment.xml').exists, 'and removes the composed files');
 
+// Python load_robot(): the library robot alone on a floor, in custom_scenes/<id>_dev/.
+// It used to be refused a room ("already has its own world"): describeScene knew only
+// the picker's Menagerie paths and uploads. The files are the ones main.js writes.
+console.log('\nload_robot() then load_environment()');
+{
+  const src = fs.readFileSync(new URL('../examples/main.js', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('window.robospaceLoadRobot = async'), src.indexOf('window.robospaceLoadRobot = async') + 3000);
+  check(/packMarkerFile\(packId\)/.test(body) && /sceneName: `\$\{packId\}_dev`/.test(body),
+    'window.robospaceLoadRobot writes the pack marker beside its scene (source scan)');
+  const manifest = robotPacks.getRobotManifest('franka_panda');
+  const { packMarkerFile } = await import('../examples/utils/environmentUI.js');
+  await sceneWriter.writeGeneratedScene(demo, {
+    sceneName: 'franka_panda_dev', robotPack: 'franka_panda', packCache: cache,
+    files: [{ path: 'scene.xml', content: sceneWriter.defaultRobotScene(manifest.entry, 'franka_panda dev scene') }, packMarkerFile('franka_panda')],
+  });
+  env.refresh();
+  const bare = env.describeScene();
+  check(bare.robot?.kind === 'pack' && bare.robot.id === 'franka_panda', `the bare robot is offered a room: ${JSON.stringify(bare.robot || bare.reason)}`);
+  const placed = await env.apply('warehouse', bare.robot);
+  check(env.active?.envId === 'warehouse' && placed.sceneDir && demo.params.scene.startsWith(placed.sceneDir), `and is placed in the warehouse (${placed.sceneDir})`);
+  await env.clear();
+  check(!env.active && demo.params.scene === 'franka_emika_panda/scene.xml', `None returns it to the picker's Panda: ${demo.params.scene}`);
+
+  // The marker must not make anything else in the folder a robot, nor carry any id.
+  const dir = '/working/custom_scenes/franka_panda_dev';
+  FS.writeFile(`${dir}/other.xml`, '<mujoco><worldbody/></mujoco>');
+  check(env.describeScene('custom_scenes/franka_panda_dev/other.xml').robot === null, 'another file beside the marker is not the robot');
+  check(env.describeScene('custom_scenes/franka_panda_dev/scene.xml').robot?.id === 'franka_panda', 'the file the marker names still is (must happen)');
+  FS.writeFile(`${dir}/robospace_pack.json`, JSON.stringify({ pack: '../evil', entry: 'scene.xml' }));
+  check(env.describeScene('custom_scenes/franka_panda_dev/scene.xml').robot === null, 'a marker whose id is not a pack id is ignored');
+}
+
 // Agent-style scenes under custom_scenes/ are not uploads.
 FS.mkdir('/working/custom_scenes/agent_scene');
 FS.writeFile('/working/custom_scenes/agent_scene/scene.xml', '<mujoco><worldbody><geom type="box" size=".1 .1 .1"/></worldbody></mujoco>');

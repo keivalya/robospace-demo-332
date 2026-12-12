@@ -65,6 +65,36 @@ export function parseRoomXml(xml, label = 'room') {
       throw new Error(`${label}: moving body ${nm ? nm[1] : '(unnamed)'} needs an explicit <inertial>; a robot whose compiler sets inertiafromgeom="false" would leave it massless.`);
     }
   }
+  // A moving part (a drawer) slides, within limits, against damping. No hinges: a hinge's
+  // range is read in the robot's compiler angle unit (degrees by default, radians for
+  // Panda), which a room cannot know. limited="true" is spelt out because a robot whose
+  // compiler sets autolimits="false" would otherwise ignore the range.
+  for (const m of body.matchAll(/<joint\b([^>]*)\/?>/g)) {
+    const a = attrsOf(m[1]);
+    const who = a.name || '(unnamed)';
+    if (a.type !== 'slide') throw new Error(`${label}: joint ${who} must be type="slide" (a hinge's range depends on the robot's angle unit).`);
+    if (a.limited !== 'true') throw new Error(`${label}: joint ${who} needs limited="true".`);
+    const range = String(a.range || '').trim().split(/\s+/).map(Number);
+    if (range.length !== 2 || !range.every(Number.isFinite) || !(range[0] < range[1])) {
+      throw new Error(`${label}: joint ${who} needs a range "lo hi" with lo < hi.`);
+    }
+    if (!(Number(a.damping) > 0)) throw new Error(`${label}: joint ${who} needs damping greater than 0.`);
+  }
+  // <contact> may only exclude contacts between room bodies, or a room body and the
+  // world: a pair or an exclude naming the robot would depend on which robot it is.
+  const contact = /<contact>([\s\S]*?)<\/contact>/.exec(body);
+  const excludes = [];
+  if (contact) {
+    const rest = contact[1].replace(/<exclude\b([^>]*)\/>/g, (whole, attrs) => {
+      const a = attrsOf(attrs);
+      for (const b of [a.body1, a.body2]) {
+        if (!(b === 'world' || /^rs_env_/.test(b || ''))) throw new Error(`${label}: <exclude> may only name rs_env_ bodies or world (found ${b || 'nothing'}).`);
+      }
+      excludes.push(`    <exclude body1="${escAttr(a.body1)}" body2="${escAttr(a.body2)}"/>`);
+      return '';
+    });
+    if (rest.trim()) throw new Error(`${label}: <contact> may only hold <exclude> elements.`);
+  }
   // Robots that touch the ground only through explicit contact pairs (apptronik_apollo,
   // toddlerbot) have those pairs remapped to this one name.
   const planes = [...body.matchAll(/<geom\b[^>]*\btype\s*=\s*"plane"[^>]*>/g)].map((m) => m[0]);
@@ -77,7 +107,7 @@ export function parseRoomXml(xml, label = 'room') {
   const names = [...body.matchAll(/\bname\s*=\s*"([^"]*)"/g)].map((m) => m[1]);
   const bad = names.filter((nm) => !nm.startsWith('rs_env_'));
   if (bad.length) throw new Error(`${label}: names must start with rs_env_ (found ${bad.slice(0, 3).join(', ')}).`);
-  return { asset: asset ? asset[1] : '', worldbody: world[1] };
+  return { asset: asset ? asset[1] : '', worldbody: world[1], excludes };
 }
 
 /**
@@ -251,6 +281,9 @@ export function composeEnvironmentXml({ robotFile, robotLabel, env, roomXml, cho
   const pedestal = (chosen.pedestal
     ? `    <geom name="rs_env_pedestal" class="${ENV_DEFAULT_CLASS}" type="${chosen.pedestal.type || 'box'}" pos="${vec(chosen.pedestal.pos)}" size="${vec(chosen.pedestal.size)}" material="rs_env_pedestal"/>\n`
     : '')
+    // Visual only (see placement.standFor): a plinth or a clamp under a base that sits
+    // above its support.
+    + (chosen.stand?.geoms || []).map((g, i) => `    <geom name="rs_env_stand${i ? `_${i}` : ''}" class="${ENV_DEFAULT_CLASS}" type="${g.type}" pos="${vec(g.pos)}" size="${vec(g.size)}"${g.quat ? ` quat="${vec(g.quat)}"` : ''} contype="0" conaffinity="0" material="rs_env_pedestal"/>\n`).join('')
     // Visual only (see placement.riserFor): fills the gap under a lifted base.
     + (chosen.riser
       ? `    <geom name="rs_env_riser" class="${ENV_DEFAULT_CLASS}" type="${chosen.riser.type}" pos="${vec(chosen.riser.pos)}" size="${vec(chosen.riser.size)}" contype="0" conaffinity="0" material="rs_env_pedestal"/>\n`
@@ -271,13 +304,13 @@ export function composeEnvironmentXml({ robotFile, robotLabel, env, roomXml, cho
   -->
 ${fromScene.xml ? `  <!-- The robot's own scene settings (physics, not stage). -->\n${fromScene.xml}\n` : ''}${ENV_DEFAULTS}
   <asset>${room.asset}
-${chosen.pedestal || chosen.riser ? '    <material name="rs_env_pedestal" rgba="0.30 0.32 0.35 1"/>\n' : ''}${propMaterials.join('\n')}
+${chosen.pedestal || chosen.riser || chosen.stand ? '    <material name="rs_env_pedestal" rgba="0.30 0.32 0.35 1"/>\n' : ''}${propMaterials.join('\n')}
   </asset>
   <worldbody>
     <frame name="rs_env" childclass="${ENV_DEFAULT_CLASS}" pos="${vec(framePos)}" quat="${vec(frameQuat)}">${room.worldbody}    </frame>
 ${pedestal}${props.map(propXml).join('\n')}
   </worldbody>
-</mujoco>
+${room.excludes.length ? `  <contact>\n${room.excludes.join('\n')}\n  </contact>\n` : ''}</mujoco>
 `;
 }
 

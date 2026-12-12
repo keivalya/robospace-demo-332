@@ -30,7 +30,11 @@
 // the vendored 3.3.2 build does not (measured: both undefined there), so profiling —
 // and therefore environments — is unavailable on ?mj=legacy.
 
-export const PROFILE_VERSION = 3;   // 3: the probe carries the scene wrapper's compiler and options
+// 3: the probe carries the scene wrapper's compiler and options
+// 4: geoms that collide only through the scene's <pair>s count as collision geometry
+// 5: a pack's home pose can come from a file its entry includes (aloha, measured at
+//    qpos0 until then)
+export const PROFILE_VERSION = 5;
 
 const JNT_FREE = 0;
 const JNT_SLIDE = 2;
@@ -152,7 +156,8 @@ export function boxRadiusAbout(box, cx, cy) {
  * @param {object} [opts]  { samples = 256, seed = 1 }
  */
 export function measureRobotProfile(model, sim, opts = {}) {
-  const { samples = 256, seed = 1 } = opts;
+  // contactGeoms: geom ids that collide only through <pair>s the probe does not carry.
+  const { samples = 256, seed = 1, contactGeoms = null } = opts;
   if (!model || !model.geom_aabb || typeof sim?.kinematics !== 'function') {
     throw new ProfileUnsupportedError(
       'Environments need the default physics build: this one does not expose the geometry '
@@ -213,7 +218,7 @@ export function measureRobotProfile(model, sim, opts = {}) {
   const allBoxes = [];
   for (let g = 0; g < model.ngeom; g++) {
     if (gtype[g] === GEOM_PLANE) continue;            // a floor in the robot file is not the robot
-    const collides = (contype[g] | conaff[g]) !== 0;
+    const collides = (contype[g] | conaff[g]) !== 0 || !!(contactGeoms && contactGeoms.has(g));
     const drawn = !ggroup || ggroup[g] < 3;
     if (!collides && !drawn) continue;
     const box = geomBox(model, gxpos, gxmat, g, ctx);

@@ -141,7 +141,22 @@ function createFakeDemo() {
   // (callers used to pre-set params.scene and let the queued job read it later, which
   // meant an overlapping reload could load someone else's scene), and params.scene is
   // updated only once the load has actually succeeded.
-  demo.reloadScene = async (sceneOverride) => {
+  //
+  // Like main.js it takes { homePose }: the load is finished with that pose
+  // (spawnState.finishSceneLoad). This double writes the pose into qpos, as
+  // applyHomePose does, records it as homePoseApplied, keeps the resulting state as the
+  // spawn (spawnQpos) and the finishing options it was given (finishOpts), and
+  // resetToSpawn() writes the spawn back, so tests assert the pose that results, not
+  // only the argument that was passed.
+  demo.homePoseApplied = null;
+  demo.finishOpts = null;
+  demo.spawnQpos = null;
+  demo.resetToSpawn = () => {
+    if (!demo.simulation || !demo.spawnQpos) return false;
+    demo.simulation.qpos.set(demo.spawnQpos);
+    return true;
+  };
+  demo.reloadScene = async (sceneOverride, opts = {}) => {
     const scene = sceneOverride ?? demo.params.scene;
     demo.reloadCount += 1;
     if (demo.compileError) {
@@ -156,6 +171,12 @@ function createFakeDemo() {
     demo.model = fakeModel();
     demo.simulation = fakeSimulation(demo.model);
     demo.params.scene = scene;
+    demo.finishOpts = opts;
+    if (opts.homePose) {
+      demo.homePoseApplied = opts.homePose;
+      demo.simulation.qpos.set(opts.homePose.qpos);
+    }
+    demo.spawnQpos = Float64Array.from(demo.simulation.qpos);
   };
   return demo;
 }
@@ -603,6 +624,11 @@ console.log('\nsnapshot v2 — serialize');
 
   const snapNoPack = bridge.serializeSnapshot();
   eq(snapNoPack.schemaVersion, 3, 'snapshots are written at schemaVersion 3');
+  demo.params.paused = true; demo.pausedBy = 'user';
+  eq(bridge.serializeSnapshot().ui?.paused, true, 'a pause the user chose is saved (control)');
+  demo.pausedBy = 'fault';
+  eq(bridge.serializeSnapshot().ui?.paused, false, 'a pause a fault imposed is not saved: the project would reopen frozen');
+  demo.params.paused = false; demo.pausedBy = null;
   eq(snapNoPack.robotPack, null, 'no pack reference when no pack is active');
   eq(snapNoPack.files.length, 3, 'without a pack every file is inlined, as in v1');
 
@@ -841,12 +867,8 @@ console.log('\nsnapshot v2 — apply');
   const { bridge, demo } = newBridge();
   const order = [];
   let seenArgs = null;
-  let homePoseApplied = null;
   bridge._agentModulesPromise = Promise.resolve({
-    sceneWriter: {
-      ...realSceneWriter,
-      applyHomePose: (d, pose) => { homePoseApplied = pose; return true; },
-    },
+    sceneWriter: realSceneWriter,
     robotPacks: {
       MENAGERIE_COMMIT: 'abc123',
       ensureRobotPack: async (mujoco, packId, sceneDir) => {
@@ -880,7 +902,7 @@ console.log('\nsnapshot v2 — apply');
   eq(order, ['pack', 'files'], 'the pack lands before files[], so a generated file wins a collision');
   eq(bridge.robotPack?.id, 'stretch_3', 'the restored pack is remembered for the next snapshot');
   eq(bridge.robotPack?.paths, ['stretch.xml'], 'and so is its file list');
-  eq(homePoseApplied, { qpos: [0.5], ctrl: [] },
+  eq(demo.homePoseApplied, { qpos: [0.5], ctrl: [] },
     'with no saved sim state the pack home pose is applied (the keyframe was stripped at fetch)');
   check(demo.mujoco.FS.files.has('/working/custom_scenes/kitchen/stretch.xml'), 'pack files are present again');
 }
@@ -932,11 +954,12 @@ console.log('\nsnapshot v2 — apply');
 }
 
 {
-  // Saved state beats the home pose — it is where the user actually left off.
+  // Saved state beats the home pose — it is where the user actually left off. The
+  // load is still finished in the home pose, because that is the spawn Reset returns
+  // to; the saved state is written over it afterwards.
   const { bridge, demo } = newBridge();
-  let homePoseApplied = null;
   bridge._agentModulesPromise = Promise.resolve({
-    sceneWriter: { ...realSceneWriter, applyHomePose: (d, pose) => { homePoseApplied = pose; return true; } },
+    sceneWriter: realSceneWriter,
     robotPacks: {
       MENAGERIE_COMMIT: 'abc123',
       ensureRobotPack: async () => ({ entry: 'stretch.xml', paths: [], patched: [], homePose: { qpos: [0.5], ctrl: [] } }),
@@ -951,17 +974,19 @@ console.log('\nsnapshot v2 — apply');
     files: [{ path: 'custom_scenes/kitchen/scene.xml', encoding: 'utf8', content: SCENE_XML }],
     sim: { qpos: Array(7).fill(0.25), qvel: Array(7).fill(0), ctrl: [0, 0] },
   });
-  eq(homePoseApplied, null, 'saved sim state takes precedence over the home pose');
-  eq(demo.simulation.qpos[0], 0.25, 'saved qpos is restored');
+  eq(demo.homePoseApplied, { qpos: [0.5], ctrl: [] }, 'the load is finished in the home pose (the spawn Reset returns to)');
+  eq(demo.spawnQpos[0], 0.5, 'and the spawn recorded is that pose');
+  eq(demo.simulation.qpos[0], 0.25, 'saved sim state takes precedence over the home pose: saved qpos is restored');
+  eq([demo.finishOpts.snap, demo.finishOpts.settle], [true, {}],
+    'a generated scene a pack leads is finished as one: snapped if it floats, settled');
 }
 
 {
   // A snapshot whose state no longer fits the model used to leave the robot at
   // qpos0; now it falls back to the home pose.
-  const { bridge } = newBridge();
-  let homePoseApplied = null;
+  const { bridge, demo } = newBridge();
   bridge._agentModulesPromise = Promise.resolve({
-    sceneWriter: { ...realSceneWriter, applyHomePose: (d, pose) => { homePoseApplied = pose; return true; } },
+    sceneWriter: realSceneWriter,
     robotPacks: {
       MENAGERIE_COMMIT: 'abc123',
       ensureRobotPack: async () => ({ entry: 'stretch.xml', paths: [], patched: [], homePose: { qpos: [0.5], ctrl: [] } }),
@@ -987,8 +1012,107 @@ console.log('\nsnapshot v2 — apply');
     console.warn = realWarn;
   }
   check(warned > 0, 'a mismatched saved state is reported, not swallowed');
-  eq(homePoseApplied, { qpos: [0.5], ctrl: [] },
-    'a mismatched saved state degrades to the home pose rather than qpos0');
+  eq(demo.simulation.qpos[0], 0.5, 'a mismatched saved state degrades to the home pose rather than qpos0');
+}
+
+{
+  // The partial case: qpos fits, ctrl does not (a pack bump changed nu). The saved
+  // qpos is written before ctrl throws, so without a fallback the robot is left half
+  // in the saved state. It goes back to the spawn instead.
+  const { bridge, demo } = newBridge();
+  bridge._agentModulesPromise = Promise.resolve({
+    sceneWriter: realSceneWriter,
+    robotPacks: {
+      MENAGERIE_COMMIT: 'abc123',
+      ensureRobotPack: async () => ({ entry: 'stretch.xml', paths: [], patched: [], homePose: { qpos: [0.5], ctrl: [] } }),
+    },
+  });
+  const realWarn = console.warn;
+  console.warn = () => {};
+  try {
+    await bridge.applySnapshot({
+      schemaVersion: 2,
+      sceneName: 'kitchen',
+      entryXmlPath: 'custom_scenes/kitchen/scene.xml',
+      robotPack: { id: 'stretch_3', commit: 'abc123' },
+      files: [{ path: 'custom_scenes/kitchen/scene.xml', encoding: 'utf8', content: SCENE_XML }],
+      sim: { qpos: Array(7).fill(0.25), ctrl: Array(999).fill(0) },
+    });
+  } finally {
+    console.warn = realWarn;
+  }
+  eq(demo.simulation.qpos[0], 0.5, 'a saved state that fails halfway is not left half written: back to the spawn');
+}
+
+for (const [len, fits] of [[5, false], [7, true]]) {
+  // A saved qpos SHORTER than the model: TypedArray.set does not throw for that, it
+  // writes a prefix and shifts nothing else, so the model's later slots keep values
+  // that belong to other joints. It must be refused like the longer case. The control
+  // (the right length) must restore.
+  const { bridge, demo } = newBridge();
+  bridge._agentModulesPromise = Promise.resolve({
+    sceneWriter: realSceneWriter,
+    robotPacks: {
+      MENAGERIE_COMMIT: 'abc123',
+      ensureRobotPack: async () => ({ entry: 'stretch.xml', paths: [], patched: [], homePose: { qpos: [0.5], ctrl: [] } }),
+    },
+  });
+  const realWarn = console.warn;
+  let warned = 0;
+  console.warn = () => { warned++; };
+  try {
+    await bridge.applySnapshot({
+      schemaVersion: 2,
+      sceneName: 'kitchen',
+      entryXmlPath: 'custom_scenes/kitchen/scene.xml',
+      robotPack: { id: 'stretch_3', commit: 'abc123' },
+      files: [{ path: 'custom_scenes/kitchen/scene.xml', encoding: 'utf8', content: SCENE_XML }],
+      sim: { qpos: Array(len).fill(0.25) },
+    });
+  } finally {
+    console.warn = realWarn;
+  }
+  if (fits) {
+    eq(demo.simulation.qpos[0], 0.25, 'control: a saved qpos of the right length is restored');
+  } else {
+    check(warned > 0 && demo.simulation.qpos[0] === 0.5,
+      'a saved qpos shorter than the model is refused, not written as a prefix: back to the spawn');
+  }
+}
+
+{
+  // A pack with no home pose (25 of 70 have none) is restored with homePose: null
+  // said out loud. Left out, main.js would fall back to the pose recorded for this
+  // scene path, which may be another robot's: the room folders alternate between
+  // robots. Someone's own scene (no pack) starts as written: no snap, no settle.
+  const { bridge, demo } = newBridge();
+  bridge._agentModulesPromise = Promise.resolve({
+    sceneWriter: realSceneWriter,
+    robotPacks: {
+      MENAGERIE_COMMIT: 'abc123',
+      ensureRobotPack: async () => ({ entry: 'so101.xml', paths: [], patched: [], homePose: null }),
+    },
+  });
+  await bridge.applySnapshot({
+    schemaVersion: 2,
+    sceneName: 'kitchen',
+    entryXmlPath: 'custom_scenes/kitchen/scene.xml',
+    robotPack: { id: 'robotstudio_so101', commit: 'abc123' },
+    files: [{ path: 'custom_scenes/kitchen/scene.xml', encoding: 'utf8', content: SCENE_XML }],
+  });
+  check(Object.prototype.hasOwnProperty.call(demo.finishOpts, 'homePose') && demo.finishOpts.homePose === null,
+    'a pack without a home pose is restored with homePose: null, explicitly');
+
+  const own = newBridge();
+  await own.bridge.applySnapshot({
+    schemaVersion: 2,
+    sceneName: 'drop',
+    entryXmlPath: 'custom_scenes/drop/scene.xml',
+    robotPack: null,
+    files: [{ path: 'custom_scenes/drop/scene.xml', encoding: 'utf8', content: SCENE_XML }],
+  });
+  eq([own.demo.finishOpts.homePose, own.demo.finishOpts.snap, own.demo.finishOpts.settle], [null, false, 0],
+    'someone\'s own scene (no pack) is restored as written: no pose, no snap, no settle');
 }
 
 console.log('\nrobot load must not destroy the user script');
@@ -1205,6 +1329,9 @@ console.log('\nguided lab target marker and run completion');
     ],
     index: 0,
     finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
+    // The replay has drawn a recorded pose into the simulation (motionRunner.showReplayFrame
+    // sets this), so the true state is the one it kept aside.
+    replaying: true,
   };
   sent.length = 0;
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
@@ -1217,6 +1344,21 @@ console.log('\nguided lab target marker and run completion');
     [0.4, 0.25, 0.35],
   ], 'RUN_COMPLETE samples sitePath across playback frames');
   eq(Array.from(demo.simulation.qpos), [0, 0], 'RUN_COMPLETE restores active playback qpos after sampling');
+
+  // Before the replay draws anything the live state is the true one, including what the
+  // script wrote after its last motion; the kept finalState is then stale.
+  demo.simulation.qpos = new Float64Array([0.1, 0.2]);
+  demo.playback = {
+    frames: [new Float64Array([0.4, -0.15]), new Float64Array([0.4, 0.25])],
+    index: 0,
+    finalState: { qpos: new Float64Array([0.4, 0.25]), qvel: new Float64Array([0, 0]) },
+    replaying: false,
+  };
+  sent.length = 0;
+  bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });
+  const writtenMsg = sent.find((entry) => entry.msg.type === 'RUN_COMPLETE');
+  eq(writtenMsg?.msg.payload?.sitePos, [0.1, 0.2, 0.35], 'RUN_COMPLETE reports a state written after the last motion, before any replay frame');
+  eq(Array.from(demo.simulation.qpos), [0.1, 0.2], 'and leaves it live');
   demo.playback = null;
 
   // Multi-waypoint and orientation-arrow SET_LAB_TARGET normalization.
@@ -1271,6 +1413,7 @@ console.log('\nguided lab target marker and run completion');
     ],
     index: 0,
     finalState: { qpos: new Float64Array([0.4, 0.25, 0.025]), qvel: new Float64Array([0, 0, 0]) },
+    replaying: true,     // the live pose is a recorded frame (see the RUN_COMPLETE case above)
   };
   sent.length = 0;
   bridge.emitRunComplete({ ok: true, stopped: false, mode: 'python', error: null });

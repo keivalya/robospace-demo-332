@@ -5,8 +5,13 @@
 // window.robospaceLoadRobot(), so what you verify by hand is what the agent runs.
 
 import { ensureRobotPack } from './robotPacks.js';
-import { readModelNames, readNames } from '../mujocoUtils.js';
+import { readModelNames, readNames, compileModel } from '../mujocoUtils.js';
+import { geomBox } from './robotProfile.js';
+import { floatingRoot } from './spawnState.js';
+import { stagePathFor, stageSceneXml, stageFloorFor } from './stageScene.js';
 import { assertSafeSceneName, safeRelativePath, resolveEntryXmlPath } from './safePath.js';
+import { finishSceneLoad } from './spawnState.js';
+export { stagePathFor, entryForStagePath } from './stageScene.js';
 
 export function ensureDir(FS, dirPath) {
   if (!dirPath || dirPath === '/' || FS.analyzePath(dirPath).exists) return;
@@ -81,7 +86,11 @@ export function readModelStats(model) {
  * @param {string} [spec.entryXmlPath]       Defaults to "<sceneName>/scene.xml".
  * @param {Function} [spec.onProgress]       Forwarded to ensureRobotPack.
  * @param {object} [spec.packCache]          Byte cache for the pack; defaults to IndexedDB.
- * @param {object|number} [spec.settle]      Passed to settle(); see below. 0 skips it.
+ * @param {object|number} [spec.settle]      Passed to settle() (spawnState.js). 0 skips it.
+ *                                           Without robotPack the default is 0: the
+ *                                           scene starts as written.
+ * @param {boolean} [spec.snap]              false: do not snap a floating robot onto its
+ *                                           support (rooms place the support themselves).
  * @param {Function} [spec.compose]          Called once the pack is on disk and before
  *   anything is compiled, as compose({ sceneDir, root, pack }) where pack is
  *   { id, entry, homePose, paths } or null. Returns { files, entryXmlPath } to add.
@@ -149,10 +158,22 @@ export async function writeGeneratedScene(demo, spec) {
   }
 
   demo.params.scene = entryXmlPath;
-  await demo.reloadScene();      // throws MJCF_COMPILE_ERROR with the diagnostic
+  // finish: false — this function finishes the load itself, below, because only it
+  // knows the pack's home pose. Letting reloadScene finish too would settle twice.
+  await demo.reloadScene(undefined, { finish: false, route: spec.route || 'generated' });   // throws MJCF_COMPILE_ERROR with the diagnostic
 
-  applyHomePose(demo, homePose);
-  const settled = settle(demo, spec.settle);
+  // A library robot leads the scene: pose it, snap it if it floats, and settle the
+  // scene as generated scenes always were. Without one, the scene is someone's own
+  // and starts as written: its first free body may be a ball, not a robot to snap, and
+  // a pendulum or a drop must not be run for three hidden seconds before anyone sees it.
+  const robotLeads = !!robotPack;
+  const spawn = finishSceneLoad(demo, {
+    homePose,
+    recordHomePose: true,
+    settle: robotLeads ? spec.settle : (spec.settle !== undefined ? spec.settle : 0),
+    snap: robotLeads ? spec.snap : false,
+  });
+  const settled = spawn ? spawn.settled : { steps: 0, seconds: 0, atRest: false, unstable: false };
 
   return {
     entryXmlPath,
@@ -166,100 +187,9 @@ export async function writeGeneratedScene(demo, spec) {
   };
 }
 
-/**
- * Runs the simulation forward before the first frame is drawn, so the scene
- * appears at rest instead of visibly lurching.
- *
- * Even from a correct home pose there is an unavoidable startup transient: a
- * fresh mjData has every joint exactly at its target with zero velocity, and the
- * first few steps resolve initial contact and gravity all at once. Measured on
- * Stretch 3, joint_wrist_pitch peaks at 24.6 rad/s on the second timestep and the
- * base yaws ~5° before coming to rest — all of it inside the first half second,
- * which reads as the robot twitching or spinning as it spawns. Panda's arm sags
- * onto its position targets over a similar window.
- *
- * Stepping headlessly is cheap (a few hundred steps of wall time) and makes the
- * first rendered frame the settled one.
- */
-export function settle(demo, opts = {}) {
-  const { maxSeconds = 3.0, restThreshold = 1e-2, chunk = 25 } =
-    typeof opts === 'number' ? { maxSeconds: opts } : opts;
-  if (!demo.simulation || !demo.model || !(maxSeconds > 0)) return { steps: 0, seconds: 0, atRest: false };
-
-  const timestep = demo.model.getOptions().timestep || 0.002;
-  const budget = Math.min(Math.round(maxSeconds / timestep), 5000);   // cap: never hang the tab
-
-  // Stop as soon as it is actually at rest rather than after a fixed time: the
-  // two robots need very different amounts. Panda quiets down in ~0.2 s, while
-  // Stretch's lift has to travel 0.6 m to reach its home target and is still
-  // moving at 0.5 s. A fixed window either wastes time or shows a moving robot.
-  let steps = 0;
-  let atRest = false;
-  try {
-    while (steps < budget) {
-      const n = Math.min(chunk, budget - steps);
-      for (let i = 0; i < n; i++) demo.simulation.step();
-      // Every stepping site feeds the clock, without exception — that invariant is
-      // what test/sim-clock.test.mjs enforces. Optional chaining because
-      // tools/check-scene.mjs builds a bare demo with no clock.
-      demo.simClock?.advance(n, timestep);
-      steps += n;
-      let peak = 0;
-      const qvel = demo.simulation.qvel;
-      for (let i = 0; i < qvel.length; i++) {
-        const a = Math.abs(qvel[i]);
-        if (a > peak) peak = a;
-      }
-      if (peak < restThreshold) { atRest = true; break; }
-    }
-    demo.simulation.forward();
-  } catch (e) {
-    console.warn('[sceneWriter] settling failed:', e);
-    return { steps: 0, seconds: 0, atRest: false };
-  }
-  // Reset the render loop's wall-clock accumulator. Either value costs one resynced
-  // frame — the loop resyncs whenever the gap exceeds 35 ms, and after settling it
-  // always does — so this is housekeeping, not correctness.
-  if (typeof demo.mujoco_time === 'number') demo.mujoco_time = 0.0;
-  // Simulation time is deliberately NOT reset here: settling genuinely advanced the
-  // physics, and a script reading get_time() should see that rather than a pretend
-  // zero. It was accumulated per chunk above.
-  return { steps, seconds: steps * timestep, atRest };
-}
-
-/**
- * Puts the robot into its home pose by writing state, since the <keyframe> that
- * used to carry it has been removed (see robotPacks.extractAndStripKeyframes —
- * leaving it in aborts mj_makeData as soon as the scene adds a joint).
- *
- * Writing only the leading values is what makes this safe: an <include> placed
- * first means the robot's bodies are created first, so its qpos/ctrl occupy the
- * leading slots and anything the scene adds lands after them. That ordering is
- * why generated scenes must keep <include> as the first element.
- *
- * Without this, robots spawn at qpos0 and visibly lurch: Panda's arm starts
- * straight out and sags ~0.19 rad against its position actuators, and Stretch
- * drifts ~2.4° of yaw before settling.
- */
-export function applyHomePose(demo, homePose) {
-  if (!homePose || !demo.simulation || !demo.model) return false;
-  const { qpos, ctrl } = homePose;
-  try {
-    if (qpos && qpos.length) {
-      demo.simulation.qpos.set(qpos.slice(0, Math.min(qpos.length, demo.model.nq)), 0);
-    }
-    if (ctrl && ctrl.length) {
-      demo.simulation.ctrl.set(ctrl.slice(0, Math.min(ctrl.length, demo.model.nu)), 0);
-    }
-    // qvel stays zero: mj_makeData zeroes it, and a fresh scene should start at rest.
-    demo.simulation.forward();
-    return true;
-  } catch (e) {
-    // A pose that no longer fits the model is not worth failing a load over.
-    console.warn('[sceneWriter] could not apply home pose:', e);
-    return false;
-  }
-}
+// applyHomePose and settle live in spawnState.js, which main.js imports statically
+// and which must not pull in robotPacks. Re-exported for existing importers.
+export { applyHomePose, settle } from './spawnState.js';
 
 /** A minimal scene that just stands a registry robot on a checkered floor.
  *  Mirrors examples/scenes/universal_robots_ur5e/scene.xml: no <compiler> here,
@@ -289,4 +219,38 @@ export function defaultRobotScene(robotEntryXml, modelName = 'robospace scene') 
   </worldbody>
 </mujoco>
 `;
+}
+
+/**
+ * Gives a floorless Menagerie entry a stage to stand on (see stageScene.js), and
+ * returns the stage's path; or null when the model has a floor of its own. Compiles
+ * the model alone once to measure it at home. Only ever called for small models (the
+ * three that need it are under 2 MB), so the extra compile is cheap.
+ *
+ * @param {object} demo        needs mujoco
+ * @param {string} xmlPath     Menagerie entry relative to /working, e.g. "franka_emika_panda/hand.xml"
+ * @param {object|null} homePose
+ */
+export function writeStageScene(demo, xmlPath, homePose = null) {
+  const mujoco = demo.mujoco;
+  const stage = stagePathFor(xmlPath);
+  if (!stage) return null;
+  const model = compileModel(mujoco, `/working/${xmlPath}`);
+  let sim = null;
+  try {
+    sim = new mujoco.Simulation(model, new mujoco.State(model));
+    if (homePose?.qpos?.length) sim.qpos.set(homePose.qpos.slice(0, Math.min(homePose.qpos.length, model.nq)), 0);
+    sim.forward();
+    const ctx = {};
+    const xpos = sim.geom_xpos;
+    const xmat = sim.geom_xmat;
+    const floorZ = stageFloorFor(model, (g) => geomBox(model, xpos, xmat, g, ctx)[2], { floating: !!floatingRoot(model) });
+    if (floorZ === null) return null;
+    const file = xmlPath.slice(xmlPath.lastIndexOf('/') + 1);
+    mujoco.FS.writeFile(`/working/${stage}`, new TextEncoder().encode(stageSceneXml(file, floorZ)));
+    return stage;
+  } finally {
+    try { sim?.free?.(); } catch (_) { /* gone */ }
+    if (!sim) { try { model?.delete?.(); } catch (_) { /* gone */ } }
+  }
 }

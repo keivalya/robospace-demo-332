@@ -77,6 +77,28 @@ export function _queueLength() {
   return queue.length;
 }
 
+// ─── scene labels ────────────────────────────────────────────────────────────
+
+/**
+ * What a scene is called in an event: the Menagerie path for a registry robot (its
+ * own public name), and only a kind for anything a user made. An upload's directory is
+ * named after the user's file, which can say anything about them, so it never leaves
+ * the page; nor does an agent scene's name.
+ */
+export function sceneLabel(scene) {
+  const s = String(scene || '');
+  if (!s) return 'none';
+  if (/\/robospace_environment\.xml$/.test(s)) return 'environment';
+  if (s.startsWith('custom_scenes/')) return 'custom';
+  if (/^[a-z0-9_]+\/[A-Za-z0-9_.-]+\.xml$/.test(s) && s.length <= 90) return s;
+  return 'other';
+}
+
+/** Whole megabytes, for a GA4 numeric parameter. */
+export function megabytes(bytes) {
+  return bytes > 0 ? Math.round(bytes / 1048576) : 0;
+}
+
 // ─── helpers used by the WASM instrumentation ────────────────────────────────
 
 /**

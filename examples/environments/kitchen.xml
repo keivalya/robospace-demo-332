@@ -1,5 +1,5 @@
 <!--
-  RoboSpace environment: kitchen (v1).
+  RoboSpace environment: kitchen (v2: the counter drawer).
 
   Room coordinates: origin at the centre of the floor, +x east, +y toward the back
   wall, z up, metres. The room is a cutaway: walls on the back and both sides, the
@@ -20,6 +20,10 @@
       robot's meshdir/texturedir
     * visual-only detail has contype="0" conaffinity="0"; everything else collides
     * free bodies rest exactly on the surface beneath them, with a realistic mass
+    * a moving part (a drawer) has a slide joint with limited="true", a range and
+      damping, and its own inertial; no hinges, because a hinge range is read in the
+      robot's compiler angle unit, which a room cannot know
+    * <contact> may only hold <exclude> between rs_env_ bodies or the world
 
   The workstations and floor areas a robot can be placed at are declared in
   environments.js, in these same room coordinates.
@@ -66,20 +70,49 @@
 
     <!-- Counter run along the back wall: x -2.5..1.1, front edge y=1.58, top z=0.90. -->
     <geom name="rs_env_counter_plinth" type="box" size="1.8 0.26 0.05" pos="-0.7 1.94 0.05" material="rs_env_kitchen_black"/>
-    <geom name="rs_env_counter_body" type="box" size="1.8 0.29 0.38" pos="-0.7 1.91 0.48" material="rs_env_kitchen_cabinet"/>
+    <!-- The counter body (x -2.5..1.1, y 1.62..2.20, z 0.10..0.86) in five boxes around
+         the drawer's cavity, x -0.665..-0.095, y 1.62..2.06, z 0.17..0.82, so the drawer
+         and anything in it touch nothing of the counter when closed. -->
+    <geom name="rs_env_counter_body_l" type="box" size="0.9175 0.29 0.38" pos="-1.5825 1.91 0.48" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_counter_body_r" type="box" size="0.5975 0.29 0.38" pos="0.5025 1.91 0.48" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_counter_body_back" type="box" size="0.285 0.07 0.38" pos="-0.38 2.13 0.48" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_counter_body_below" type="box" size="0.285 0.22 0.035" pos="-0.38 1.84 0.135" material="rs_env_kitchen_cabinet"/>
+    <geom name="rs_env_counter_body_above" type="box" size="0.285 0.22 0.02" pos="-0.38 1.84 0.84" material="rs_env_kitchen_cabinet"/>
     <geom name="rs_env_counter_top" type="box" size="1.8 0.31 0.02" pos="-0.7 1.89 0.88" material="rs_env_kitchen_worktop"/>
     <geom name="rs_env_counter_door_1" type="box" size="0.28 0.004 0.34" pos="-2.18 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_door_2" type="box" size="0.28 0.004 0.34" pos="-1.58 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_door_3" type="box" size="0.28 0.004 0.34" pos="-0.98 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
-    <geom name="rs_env_counter_door_4" type="box" size="0.28 0.004 0.34" pos="-0.38 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_door_5" type="box" size="0.28 0.004 0.34" pos="0.22 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_door_6" type="box" size="0.28 0.004 0.34" pos="0.80 1.617 0.48" material="rs_env_kitchen_door" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_handle_1" type="box" size="0.08 0.008 0.008" pos="-2.18 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_handle_2" type="box" size="0.08 0.008 0.008" pos="-1.58 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_handle_3" type="box" size="0.08 0.008 0.008" pos="-0.98 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
-    <geom name="rs_env_counter_handle_4" type="box" size="0.08 0.008 0.008" pos="-0.38 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_handle_5" type="box" size="0.08 0.008 0.008" pos="0.22 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
     <geom name="rs_env_counter_handle_6" type="box" size="0.08 0.008 0.008" pos="0.80 1.605 0.76" material="rs_env_kitchen_brass" contype="0" conaffinity="0"/>
+
+    <!-- A drawer in place of the fourth door, in front of the aisle, so a mobile robot
+         standing there can open it. It slides out up to 0.40 m (toward -y) on runners
+         modelled as damping (20 N s/m) and friction (3 N): a modelling choice, not a
+         measurement, so that it coasts a few centimetres after a pull. It sits in a cavity
+         in the counter, its front flush with the counter face; contact with the room's
+         static geometry is excluded below, so the runner model is its only interaction
+         with the cabinet. It still collides with the robot and with anything put in it,
+         and it carries what is put in it. 2.9 kg in all, inertia
+         about its centre of mass computed from its boxes and checked against MuJoCo's.
+         The handle is a bar on standoffs, 24 mm proud of the front, for a gripper to hook. -->
+    <body name="rs_env_drawer" pos="-0.38 1.614 0.48">
+      <joint name="rs_env_drawer_slide" type="slide" axis="0 -1 0" limited="true" range="0 0.4" damping="20" frictionloss="3"/>
+      <inertial pos="0 0.14256 -0.11966" mass="2.9" fullinertia="0.187157 0.204138 0.177319 0 0 0.0461276"/>
+      <geom name="rs_env_drawer_front" type="box" size="0.28 0.006 0.34" mass="1.2" material="rs_env_kitchen_door"/>
+      <geom name="rs_env_drawer_post_l" type="box" size="0.006 0.012 0.006" pos="-0.07 -0.018 0.27" mass="0.02" material="rs_env_kitchen_brass"/>
+      <geom name="rs_env_drawer_post_r" type="box" size="0.006 0.012 0.006" pos="0.07 -0.018 0.27" mass="0.02" material="rs_env_kitchen_brass"/>
+      <geom name="rs_env_drawer_handle" type="box" size="0.085 0.006 0.007" pos="0 -0.036 0.27" mass="0.06" material="rs_env_kitchen_brass"/>
+      <geom name="rs_env_drawer_bottom" type="box" size="0.26 0.215 0.006" pos="0 0.221 -0.30" mass="0.6" material="rs_env_kitchen_cabinet"/>
+      <geom name="rs_env_drawer_side_l" type="box" size="0.006 0.215 0.10" pos="-0.254 0.221 -0.194" mass="0.35" material="rs_env_kitchen_cabinet"/>
+      <geom name="rs_env_drawer_side_r" type="box" size="0.006 0.215 0.10" pos="0.254 0.221 -0.194" mass="0.35" material="rs_env_kitchen_cabinet"/>
+      <geom name="rs_env_drawer_back" type="box" size="0.26 0.006 0.10" pos="0 0.430 -0.194" mass="0.3" material="rs_env_kitchen_cabinet"/>
+      <site name="rs_env_drawer_grip" pos="0 -0.036 0.27" size="0.01" group="3"/>
+    </body>
 
     <!-- Sink and tap under the window, hob to the right. -->
     <geom name="rs_env_sink" type="box" size="0.36 0.21 0.002" pos="-0.9 1.92 0.902" material="rs_env_kitchen_steel" contype="0" conaffinity="0"/>
@@ -133,4 +166,8 @@
       <geom type="cylinder" size="0.075 0.08" mass="0.9" material="rs_env_kitchen_steel"/>
     </body>
   </worldbody>
+
+  <contact>
+    <exclude body1="world" body2="rs_env_drawer"/>
+  </contact>
 </mujoco>

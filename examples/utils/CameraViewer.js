@@ -433,10 +433,46 @@ export class CameraViewer {
   }
 
   /**
+   * The studio capture's target. r150 writes every render target linear (its output
+   * encoding applies to the canvas only), so a studio frame is tone-mapped linear light
+   * and is encoded to sRGB on readback. Float where the device can render to it, so the
+   * dark tones keep their precision through that encoding; 8-bit otherwise.
+   */
+  _studioTarget(renderer, width, height) {
+    const floatOk = !!(renderer.capabilities && renderer.capabilities.isWebGL2
+      && renderer.extensions && renderer.extensions.has('EXT_color_buffer_float'));
+    const type = floatOk ? THREE.FloatType : THREE.UnsignedByteType;
+    const t = this._studioOffscreen;
+    if (!t || t.width !== width || t.height !== height || t.texture.type !== type) {
+      if (t) t.dispose();
+      this._studioOffscreen = new THREE.WebGLRenderTarget(width, height, {
+        minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, format: THREE.RGBAFormat, type,
+      });
+    }
+    return this._studioOffscreen;
+  }
+
+  /** Reads a studio frame and encodes linear to sRGB bytes. */
+  _readStudio(renderer, target, width, height) {
+    const n = width * height * 4;
+    const src = target.texture.type === THREE.FloatType ? new Float32Array(n) : new Uint8Array(n);
+    renderer.readRenderTargetPixels(target, 0, 0, width, height, src);
+    const scale = src instanceof Float32Array ? 1 : 1 / 255;
+    const out = new Uint8Array(n);
+    for (let i = 0; i < n; i++) {
+      let v = src[i] * scale;
+      v = v <= 0 ? 0 : v >= 1 ? 1 : v;
+      if ((i & 3) !== 3) v = v <= 0.0031308 ? v * 12.92 : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+      out[i] = Math.round(v * 255);
+    }
+    return out;
+  }
+
+  /**
    * Captures an image from a camera into a buffer or data URL.
    * Reuses offscreen render target to avoid GPU memory leaks.
    */
-  captureImage(renderer, scene, simulation, model, cameraId, width = 320, height = 240, format = 'numpy') {
+  captureImage(renderer, scene, simulation, model, cameraId, width = 320, height = 240, format = 'numpy', profile = 'mujoco') {
     if (!renderer || !scene || !model || !simulation) return null;
 
     let camIdx = this.getGripperCameraIndex();
@@ -456,9 +492,11 @@ export class CameraViewer {
         format: THREE.RGBAFormat,
       });
     }
+    const studio = profile === 'studio';
+    const target = studio ? this._studioTarget(renderer, width, height) : this._offscreenTarget;
 
     const prevTarget = renderer.getRenderTarget();
-    renderer.setRenderTarget(this._offscreenTarget);
+    renderer.setRenderTarget(target);
     renderer.setScissorTest(false);
 
     // 1. Update camera pose and intrinsics first
@@ -499,16 +537,39 @@ export class CameraViewer {
     // Both terms are needed, and specular is worth only the remaining 0.3, so it
     // is skipped -- matching a highlight would also need the material models to
     // agree, which MeshPhysicalMaterial and MuJoCo's shading do not.
-    const headlight = this._applyHeadlight(scene, model);
-    renderer.render(scene, this._threeCamera);
-    this._removeHeadlight(scene, headlight);
+    //
+    // Rendered in the "mujoco" profile unless the caller asks for "studio": the screen's
+    // tone mapping, image lighting and colour decoding are for people, and the frames a
+    // policy is shown must stay what the board measured (utils/renderProfile.js).
+    const draw = () => {
+      const headlight = profile === 'mujoco' ? this._applyHeadlight(scene, model) : null;
+      // A colour background is a clear colour: never tone mapped or encoded. The studio
+      // capture is encoded to sRGB after readback, so it is cleared with the colour
+      // decoded first, and comes out the colour the screen shows.
+      const bg = studio && scene.background && scene.background.isColor ? scene.background : null;
+      const bgWas = bg ? bg.clone() : null;
+      if (bg) bg.convertSRGBToLinear();
+      try {
+        renderer.render(scene, this._threeCamera);
+      } finally {
+        if (bg) bg.copy(bgWas);
+        this._removeHeadlight(scene, headlight);
+      }
+    };
+    if (this.renderProfiles) this.renderProfiles.withProfile(profile, draw);
+    else draw();
 
     for (let i = 0; i < hiddenReflectors.length; i++) {
       hiddenReflectors[i].visible = true;
     }
 
-    const rawPixels = new Uint8Array(width * height * 4);
-    renderer.readRenderTargetPixels(this._offscreenTarget, 0, 0, width, height, rawPixels);
+    let rawPixels;
+    if (studio) {
+      rawPixels = this._readStudio(renderer, target, width, height);
+    } else {
+      rawPixels = new Uint8Array(width * height * 4);
+      renderer.readRenderTargetPixels(this._offscreenTarget, 0, 0, width, height, rawPixels);
+    }
 
     renderer.setRenderTarget(prevTarget);
     this._threeCamera.aspect = oldAspect;
@@ -570,6 +631,10 @@ export class CameraViewer {
     if (this._offscreenTarget) {
       this._offscreenTarget.dispose();
       this._offscreenTarget = null;
+    }
+    if (this._studioOffscreen) {
+      this._studioOffscreen.dispose();
+      this._studioOffscreen = null;
     }
     if (this._panel && this._panel.parentElement) {
       this._panel.parentElement.removeChild(this._panel);

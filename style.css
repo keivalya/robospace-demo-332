@@ -184,6 +184,18 @@ body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
 .sim-status.running .sim-status-dot { background: #3b82f6; box-shadow: 0 0 8px rgba(59,130,246,0.6); animation: pulse-dot 1.2s ease-in-out infinite; }
 .sim-status.error   .sim-status-dot { background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,0.6); }
 
+/* Real-time factor, shown only when the device cannot keep up (main.js _sampleRealTime). */
+.sim-rtf {
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    color: #f5a524;
+    background: rgba(245,165,36,0.12);
+    font-variant-numeric: tabular-nums;
+    cursor: help;
+}
+.sim-rtf[hidden] { display: none; }
+
 @keyframes pulse-dot {
     0%, 100% { transform: scale(1);   opacity: 1; }
     50%      { transform: scale(1.35); opacity: 0.7; }
@@ -815,6 +827,22 @@ body.lab-mode:not(.lab-view-open) #plot-toggle-button { display: none; }
 .error-text {
     white-space: pre-wrap;
     word-break: break-word;
+}
+
+/* A fix the user can apply from the message itself ("Reload page"). */
+.error-action {
+    margin-left: 6px;
+    background: rgba(255, 100, 100, 0.12);
+    border: 1px solid rgba(255, 136, 136, 0.5);
+    color: #ffb3b3;
+    font: inherit;
+    padding: 1px 8px;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.error-action:hover {
+    background: rgba(255, 100, 100, 0.24);
 }
 
 /* ── Live plot panel (floats over viewport) ──────────────── */
@@ -1606,6 +1634,7 @@ kbd {
     .toolbar-section-scene .tp-trigger { max-width: 34vw; }
     .sim-status { padding: 4px 8px; font-size: 12px; }
     .sim-status-label { font-size: 12px; }
+    .sim-rtf-suffix { display: none; }   /* "0.40x" alone; the title still explains */
 
     #main-split {
         top: 52px;

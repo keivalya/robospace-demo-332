@@ -511,6 +511,13 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
     let material = new THREE.MeshPhysicalMaterial();
     material.color = new THREE.Color(1, 1, 1);
 
+    // Per material: does its texture repeat per metre (texuniform) or per object?
+    // Read once: on the official build the array is rebuilt from per-element
+    // accessors on every access (mujocoCompat.js). A build that cannot read it at
+    // all falls back to "per object", which is what this code always assumed.
+    let texUniform = null;
+    try { texUniform = model.mat_texuniform || null; } catch (_) { texUniform = null; }
+
     // Loop through the MuJoCo geoms and recreate them in three.js.
     for (let g = 0; g < model.ngeom; g++) {
       // Only visualize geom groups up to 2 (same default behavior as simulate).
@@ -538,7 +545,9 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
       if (type == mujoco.mjtGeom.mjGEOM_PLANE.value) {
         // Special handling for plane later.
       } else if (type == mujoco.mjtGeom.mjGEOM_HFIELD.value) {
-        // TODO: Implement this.
+        // Terrain. It used to draw a small sphere, so locomotion scenes on uneven
+        // ground showed the robot walking on nothing.
+        geometry = hfieldGeometry(model, model.geom_dataid[g]) || geometry;
       } else if (type == mujoco.mjtGeom.mjGEOM_SPHERE.value) {
         geometry = new THREE.SphereGeometry(size[0]);
       } else if (type == mujoco.mjtGeom.mjGEOM_CAPSULE.value) {
@@ -635,21 +644,33 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
           let height   = model.tex_height[texId];
           let offset   = model.tex_adr   [texId];
           let rgbArray = model.tex_rgb   ;
-          
+          // Channels per texel. The official build stores PNGs with alpha as 4
+          // channels and grey images as 1 (tex_nchannel); reading every texture as RGB
+          // scrambled those. The legacy build has no tex_nchannel and is always 3.
+          const nch = (model.tex_nchannel && model.tex_nchannel[texId] > 0) ? model.tex_nchannel[texId] : 3;
+
           // ADD BOUNDS CHECKING HERE - This is the fix for the error
           if (rgbArray && offset >= 0 && width > 0 && height > 0) {
             let totalPixels = width * height;
-            let requiredRGBLength = offset + (totalPixels * 3);
-            
+            let requiredRGBLength = offset + (totalPixels * nch);
+
             // Check if we have enough data in the RGB array
             if (rgbArray.length >= requiredRGBLength) {
               let rgbaArray = new Uint8Array(width * height * 4);
               for (let p = 0; p < totalPixels; p++){
-                let rgbIndex = offset + (p * 3);
-                rgbaArray[(p * 4) + 0] = rgbArray[rgbIndex + 0];
-                rgbaArray[(p * 4) + 1] = rgbArray[rgbIndex + 1];
-                rgbaArray[(p * 4) + 2] = rgbArray[rgbIndex + 2];
-                rgbaArray[(p * 4) + 3] = 255; // Full opacity
+                let rgbIndex = offset + (p * nch);
+                if (nch >= 3) {
+                  rgbaArray[(p * 4) + 0] = rgbArray[rgbIndex + 0];
+                  rgbaArray[(p * 4) + 1] = rgbArray[rgbIndex + 1];
+                  rgbaArray[(p * 4) + 2] = rgbArray[rgbIndex + 2];
+                  rgbaArray[(p * 4) + 3] = nch === 4 ? rgbArray[rgbIndex + 3] : 255;
+                } else {
+                  const v = rgbArray[rgbIndex];
+                  rgbaArray[(p * 4) + 0] = v;
+                  rgbaArray[(p * 4) + 1] = v;
+                  rgbaArray[(p * 4) + 2] = v;
+                  rgbaArray[(p * 4) + 3] = nch === 2 ? rgbArray[rgbIndex + 1] : 255;
+                }
               }
               texture = new THREE.DataTexture(rgbaArray, width, height, THREE.RGBAFormat, THREE.UnsignedByteType);
               // Tiling comes from the material, not from a guess. This used to
@@ -658,9 +679,34 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
               // texrepeat="12 12", so the browser tiled it 50x where the
               // inference board tiled it 12x. A vision policy is shown that
               // difference directly.
-              const rx = model.mat_texrepeat ? model.mat_texrepeat[matId * 2]     : 1;
-              const ry = model.mat_texrepeat ? model.mat_texrepeat[matId * 2 + 1] : 1;
-              texture.repeat = new THREE.Vector2(rx > 0 ? rx : 1, ry > 0 ? ry : 1);
+              let rx = model.mat_texrepeat ? model.mat_texrepeat[matId * 2]     : 1;
+              let ry = model.mat_texrepeat ? model.mat_texrepeat[matId * 2 + 1] : 1;
+              rx = rx > 0 ? rx : 1;
+              ry = ry > 0 ? ry : 1;
+              // A plane's quad has UVs 0..1 edge to edge, so the repeat is per quad.
+              // MuJoCo's rule, measured with native 3.14 (docs/rendering.md): with
+              // texuniform the texture repeats texrepeat times per 2 m, i.e.
+              // texrepeat x half-size across the plane; without it, texrepeat times
+              // across a finite plane; and an infinite plane (size 0) tiles as if its
+              // half-size were 1 either way. The quad below is 100 m when infinite,
+              // half-size 50. Ignoring this drew every Menagerie floor
+              // (texuniform, texrepeat 5, infinite) with checks 50x too large.
+              //
+              // The screen ("studio") gets MuJoCo's tiling. Policy captures
+              // ("mujoco") keep the tiling they have always had, until a board run
+              // says the change is safe: the Panda and SO-101 policies see these
+              // floors, and at 0.2 m checks this texture's 1-texel edge lines alias
+              // under the capture's nearest-texel sampling, where native mipmaps
+              // them. renderProfile.adopt() gives the studio copy rsStudioRepeat.
+              let sx = rx, sy = ry;
+              if (type == 0) {
+                const hx = model.geom_size[g * 3], hy = model.geom_size[g * 3 + 1];
+                const uniform = !!(texUniform && texUniform[matId]);
+                if (uniform || !(hx > 0)) sx *= hx > 0 ? hx : 50;
+                if (uniform || !(hy > 0)) sy *= hy > 0 ? hy : 50;
+              }
+              texture.repeat = new THREE.Vector2(rx, ry);
+              texture.userData.rsStudioRepeat = [sx, sy];
               texture.wrapS = THREE.RepeatWrapping;
               texture.wrapT = THREE.RepeatWrapping;
               texture.needsUpdate = true;
@@ -707,6 +753,22 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
             metalness        : 0.1,
           } : {}),
           ...(texture ? { map: texture } : {}),
+        });
+      }
+      // The two render profiles (utils/renderProfile.js): "mujoco" keeps exactly the
+      // values above for the camera capture; "studio" uses MJCF's PBR values on screen.
+      if (parent.renderProfiles) {
+        const mid = model.geom_matid[g];
+        const has = mid != -1;
+        parent.renderProfiles.adopt(material, {
+          hasMaterial: has,
+          specular: has ? model.mat_specular[mid] : 0.5,
+          reflectance: has ? model.mat_reflectance[mid] : 0,
+          shininess: has ? model.mat_shininess[mid] : 0.5,
+          metallic: has && model.mat_metallic ? model.mat_metallic[mid] : -1,
+          roughness: has && model.mat_roughness ? model.mat_roughness[mid] : -1,
+          emission: has && model.mat_emission ? model.mat_emission[mid] : 0,
+          rgb: [color[0], color[1], color[2]],
         });
       }
 
@@ -831,6 +893,49 @@ export async function loadSceneFromURL(mujoco, filename, parent) {
     parent.mujocoRoot = mujocoRoot;
 
     return [model, state, simulation, bodies, lights]
+}
+
+/**
+ * A height field as a three.js surface, in the geom's frame with this file's Y-up
+ * swizzle (MuJoCo x, y, z -> three x, z, -y). MuJoCo's hfield_size is
+ * [radius_x, radius_y, elevation_z, base_z]; hfield_data holds nrow x ncol elevations
+ * normalised to [0, 1], row-major, row 0 at -radius_y. The base (the box under the
+ * surface MuJoCo also collides with) is not drawn. Returns null when the build does
+ * not expose the arrays (the legacy build).
+ */
+export function hfieldGeometry(model, id) {
+  if (!(id >= 0) || !model.hfield_nrow || !model.hfield_data || !model.hfield_size) return null;
+  const nrow = model.hfield_nrow[id];
+  const ncol = model.hfield_ncol[id];
+  const adr = model.hfield_adr[id];
+  const [rx, ry, hz] = [model.hfield_size[id * 4], model.hfield_size[id * 4 + 1], model.hfield_size[id * 4 + 2]];
+  if (!(nrow > 1 && ncol > 1)) return null;
+  const pos = new Float32Array(nrow * ncol * 3);
+  const uv = new Float32Array(nrow * ncol * 2);
+  for (let r = 0; r < nrow; r++) {
+    for (let c = 0; c < ncol; c++) {
+      const i = r * ncol + c;
+      const x = -rx + (2 * rx * c) / (ncol - 1);
+      const y = -ry + (2 * ry * r) / (nrow - 1);
+      const z = hz * model.hfield_data[adr + i];
+      pos[i * 3] = x; pos[i * 3 + 1] = z; pos[i * 3 + 2] = -y;
+      uv[i * 2] = c / (ncol - 1); uv[i * 2 + 1] = r / (nrow - 1);
+    }
+  }
+  const index = [];
+  for (let r = 0; r < nrow - 1; r++) {
+    for (let c = 0; c < ncol - 1; c++) {
+      const a = r * ncol + c, b = a + 1, d = a + ncol, e = d + 1;
+      // Counter-clockwise seen from above (+three Y).
+      index.push(a, b, e, a, e, d);
+    }
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geometry.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  geometry.setIndex(index);
+  geometry.computeVertexNormals();
+  return geometry;
 }
 
 /** Downloads the scenes/examples folder to MuJoCo's virtual filesystem

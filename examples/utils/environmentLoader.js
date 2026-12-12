@@ -33,9 +33,11 @@ import { getEnvironment, ENVIRONMENTS_VERSION, surfacesOf } from '../environment
 import {
   getRobotManifest, packCommit, extractAndStripKeyframes, createIdbCache,
 } from './robotPacks.js';
-import { writeGeneratedScene, applyHomePose, settle, readModelStats, rmrf, ensureDir } from './sceneWriter.js';
+import { writeGeneratedScene, applyHomePose, readModelStats, rmrf, ensureDir } from './sceneWriter.js';
+import { finishSceneLoad } from './spawnState.js';
 import { compileModel, readNames } from '../mujocoUtils.js';
 import { measureRobotProfile, geomWorldBox, PROFILE_VERSION, ProfileUnsupportedError } from './robotProfile.js';
+import { ROBOT_PROFILES } from './robotProfiles.js';
 import { choosePlacement, planProps, planCamera, toRobot, supportHeight } from './placement.js';
 import { composeEnvironmentXml, cleanRobotXmlDetailed, robotProbeXml, parseRoomXml, sceneSettingsXml } from './environmentComposer.js';
 import { findPenetrations, describePenetrations } from './spawnCheck.js';
@@ -56,6 +58,36 @@ const memoRooms = new Map();
 
 const enc = (s) => new TextEncoder().encode(s);
 const dec = (b) => new TextDecoder('utf-8').decode(b);
+
+/**
+ * The cache key of a pinned pack's profile, the same in the browser, the generator
+ * (tools/gen-robot-profiles.mjs) and the test. It holds everything a profile depends
+ * on: the pinned files (the commit), the manifest's own entry and scene settings, which
+ * carry a home pose and can change without a new commit, and PROFILE_VERSION. A change
+ * to any of them misses the shipped table and measures at runtime instead.
+ */
+export function packProfileKey(id) {
+  const m = getRobotManifest(id) || {};
+  const digest = fnv1a(JSON.stringify({
+    entry: m.entry ?? null,
+    entryIsScene: !!m.entryIsScene,
+    sceneSettings: m.sceneSettings ?? null,
+  }));
+  return `pack/${id}@${packCommit(id)}/${digest}`;
+}
+
+// The digest of the code that measures a profile is tools/profile-digest.mjs: it reads
+// whole source files, which only Node can.
+
+/**
+ * The profile cache key of an uploaded robot. Everything the measurement reads: the
+ * cleaned XML, the home pose taken from its keyframe (the XML no longer carries it),
+ * and the floor contact pairs moved out of it. With the XML alone, an upload edited
+ * only in its keyframe reused a profile measured at the old pose, across sessions.
+ */
+export function uploadProfileKey(cleanedXml, homePose, contact) {
+  return `upload/${fnv1a(JSON.stringify({ xml: cleanedXml, homePose: homePose ?? null, contact: contact ?? [] }))}`;
+}
 
 /** FNV-1a over a string: a cache key for an uploaded robot's XML, not a security hash. */
 function fnv1a(text) {
@@ -78,6 +110,26 @@ function applyPose(model, sim, homePose) {
 }
 
 /** Robot names that task props must not reuse. */
+/**
+ * Geoms that touch the world only through the scene's <pair>s. apptronik_apollo's
+ * geoms are all contype="0": its soles meet the floor through pairs declared in its
+ * scene wrapper, which the probe leaves out (the floor they name is not there). Without
+ * this the profile fell back to the drawn soles, 4.5 mm below the colliding ones, and
+ * the robot spawned that far above every room floor.
+ */
+export function pairGeomIds(model, sceneSettings) {
+  const wanted = new Set();
+  for (const c of sceneSettings?.contact || []) {
+    if (c.tag !== 'pair') continue;
+    if (c.geom1) wanted.add(c.geom1);
+    if (c.geom2) wanted.add(c.geom2);
+  }
+  const ids = new Set();
+  if (!wanted.size) return ids;
+  readNames(model, model.name_geomadr, model.ngeom, 'geom').forEach((n, g) => { if (wanted.has(n)) ids.add(g); });
+  return ids;
+}
+
 function robotNames(model) {
   return new Set([
     ...readNames(model, model.name_bodyadr, model.nbody, 'body'),
@@ -91,10 +143,26 @@ function robotNames(model) {
  * Compiles the robot alone and measures it. `cacheKey` must change whenever the robot
  * files could (pack commit, upload content); the profile version is part of the key.
  */
-export async function profileRobot(demo, { root, robotFile, homePose, cacheKey, cache, sceneSettings = null }) {
-  const key = cacheKey ? `robospace-profile/v${PROFILE_VERSION}/${cacheKey}` : null;
-  if (key && memoProfiles.has(key)) return memoProfiles.get(key);
-  if (key && cache) {
+/** Where a profile is stored, in memory, in the shipped table and in IndexedDB. */
+export function profileStoreKey(cacheKey) {
+  return `robospace-profile/v${PROFILE_VERSION}/${cacheKey}`;
+}
+
+export async function profileRobot(demo, { root, robotFile, homePose, cacheKey, cache, sceneSettings = null, shipped = true }) {
+  const key = cacheKey ? profileStoreKey(cacheKey) : null;
+  if (key && shipped && memoProfiles.has(key)) return memoProfiles.get(key);
+  // Shipped with the app for every pinned pack (tools/gen-robot-profiles.mjs): no
+  // compile at all. Compiling the robot alone is what pushed the heaviest robots past
+  // the 2 GB heap when a room was placed around them.
+  if (key && shipped && Object.prototype.hasOwnProperty.call(ROBOT_PROFILES, key)) {
+    const shipped = ROBOT_PROFILES[key];
+    if (shipped && shipped.version === PROFILE_VERSION) {
+      const p = JSON.parse(JSON.stringify(shipped));    // the table stays untouched
+      memoProfiles.set(key, p);
+      return p;
+    }
+  }
+  if (key && shipped && cache) {
     try {
       const bytes = await cache.get(key);
       if (bytes) {
@@ -114,7 +182,7 @@ export async function profileRobot(demo, { root, robotFile, homePose, cacheKey, 
     sim = newSimulation(demo.mujoco, model);
     applyPose(model, sim, homePose);
     sim.forward();
-    const profile = measureRobotProfile(model, sim);
+    const profile = measureRobotProfile(model, sim, { contactGeoms: pairGeomIds(model, sceneSettings) });
     profile.robotBodyCount = model.nbody;
     profile.names = [...robotNames(model)];
     if (key) {
@@ -246,7 +314,7 @@ async function verifyAndRetry(demo, ctx) {
     ctx.chosen = next;
     ctx.plan = planFor(ctx.profile, ctx.env, ctx.room, next);
     writeScene(demo.mujoco.FS, ctx.root, ctx);
-    await demo.reloadScene();
+    await demo.reloadScene(undefined, { finish: false, route: 'environment_retry' });   // finished once, at the end
     applyHomePose(demo, ctx.homePose);
     report = findPenetrations(demo.model, demo.simulation, ctx.profile.robotBodyCount);
   }
@@ -277,6 +345,12 @@ export async function applyEnvironment(demo, opts) {
     // writeGeneratedScene points params.scene at the new entry before compiling it.
     // If that scene never loaded, the old one is still what runs and what must be saved.
     if (demo.model === previousModel && demo.params) demo.params.scene = previousScene;
+    // The room did load but a later step threw (a retry's reload ran out of memory):
+    // that scene is what runs now, and it was loaded with finish: false, so nothing
+    // recorded a spawn for Reset to return to. Record it as it stands, posed.
+    if (demo.model && demo.model !== previousModel && !demo.spawnState) {
+      try { finishSceneLoad(demo, { settle: 0, snap: false }); } catch (_) { /* Reset falls back to MuJoCo's */ }
+    }
     throw explainMemoryError(e, demo, opts?.robot);
   }
 }
@@ -339,7 +413,12 @@ async function applyEnvironmentUnchecked(demo, opts) {
   const ctx = { env, roomXml, room, robot, log, warnings: [], homePose: null, sceneSettings: null };
 
   const planInto = async (root, robotFile, robotLabel, cacheKey) => {
-    const profile = await profileRobot(demo, { root, robotFile, homePose: ctx.homePose, cacheKey, cache, sceneSettings: ctx.sceneSettings });
+    // opts.shippedProfiles: false measures at runtime even when a profile ships (tests
+    // compare the two; the generator records what this measures).
+    const profile = await profileRobot(demo, {
+      root, robotFile, homePose: ctx.homePose, cacheKey, cache, sceneSettings: ctx.sceneSettings,
+      shipped: opts.shippedProfiles !== false,
+    });
     // A home keyframe kept in a scene wrapper is sized for that scene; only the robot's
     // own leading slots are ours to write (applyHomePose writes leading slots).
     if (ctx.homePose) {
@@ -368,7 +447,11 @@ async function applyEnvironmentUnchecked(demo, opts) {
       robotPack: robot.id,
       onProgress,
       packCache: opts.cache || null,
+      // Posed but not settled or snapped: the spawn check below looks at the pose
+      // itself, and the room is already fitted to the robot's height.
       settle: 0,
+      snap: false,
+      route: 'environment',
       compose: async ({ sceneDir: dir, root, pack }) => {
         // The robot's own scene wrapper can hold physics the robot file does not
         // (gen-robot-manifests.mjs sceneSettingsFor): options, floor contact pairs, and
@@ -388,7 +471,7 @@ async function applyEnvironmentUnchecked(demo, opts) {
         }
         // planInto writes the scene and its metadata straight into the directory;
         // only the entry needs handing back.
-        await planInto(root, robotFile, robotLabel, `pack/${robot.id}@${packCommit(robot.id)}`);
+        await planInto(root, robotFile, robotLabel, packProfileKey(robot.id));
         return { files: [], entryXmlPath: `${dir}/${ENV_ENTRY}` };
       },
     });
@@ -428,12 +511,12 @@ async function applyEnvironmentUnchecked(demo, opts) {
     if (detail.contact.length) ctx.sceneSettings = { contact: detail.contact, floorGeoms: detail.floorGeoms };
     try {
       FS.writeFile(`${root}/${ENV_ROBOT_COPY}`, enc(cleaned));
-      await planInto(root, ENV_ROBOT_COPY, robot.label || m[1], `upload/${fnv1a(cleaned)}`);
+      await planInto(root, ENV_ROBOT_COPY, robot.label || m[1], uploadProfileKey(cleaned, kf.homePose, detail.contact));
       entryXmlPath = `${dir}/${ENV_ENTRY}`;
       // Passed explicitly rather than set on params.scene first: reloadScene only
       // adopts it on success, so a robot that will not compile in the room leaves the
       // previous scene current instead of pointing it at a broken file.
-      await demo.reloadScene(entryXmlPath);
+      await demo.reloadScene(entryXmlPath, { finish: false, route: 'environment' });   // finished once, at the end
     } catch (e) {
       if (demo.model === previousModel) restoreFiles(FS, saved);
       throw e;
@@ -442,7 +525,11 @@ async function applyEnvironmentUnchecked(demo, opts) {
   }
 
   const { report, retries } = await verifyAndRetry(demo, ctx);
-  const settled = settle(demo, opts.settle);
+  // The same finishing step as every other load: settle (unless that means falling
+  // over) and record the result as the spawn Reset returns to. No snap: the room was
+  // placed so the robot stands on it.
+  const spawn = finishSceneLoad(demo, { homePose: ctx.homePose, recordHomePose: true, settle: opts.settle, snap: false });
+  const settled = spawn ? spawn.settled : { steps: 0, seconds: 0, atRest: false, unstable: false };
 
   return {
     envId: env.id,

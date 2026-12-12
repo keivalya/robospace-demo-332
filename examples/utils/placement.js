@@ -26,6 +26,9 @@ const PEDESTAL_GAP = 0.04;    // base edge to the surface edge, when standing be
 const PEDESTAL_MARGIN = 0.03; // pedestal radius beyond the base radius
 const FLOOR_GAP = 0.10;       // mobile base edge to the surface it works at
 const RISER_MIN = 0.005;      // a gap under the base worth filling with a visual riser
+const STAND_POST_RADIUS = 0.02;   // the post of a stand beside a base with parts hanging under it
+const STAND_ARM = 0.03;           // thickness of the arm from that post to the base
+const STAND_FOOT = [0.06, 0.004]; // radius and half-height of the post's foot plate
 // A fixed-base robot this tall above its support stands on the floor, not on a desk:
 // measured over Menagerie, google_robot is 1.78 m and the next tallest fixed robot
 // (flexiv_rizon4) 0.89 m, so the threshold sits in a wide empty gap.
@@ -129,6 +132,134 @@ export function riserFor(profile) {
 }
 
 /**
+ * A visual-only stand under a base that floats above its support, or null.
+ *
+ * Some fixed robots' bases start above their own model origin, and the surface goes at
+ * the origin (baseSupportHeight), so in a room they hover: measured over the pinned
+ * packs, ufactory_xarm7 by 120 mm (its link_base is at z = 0.12), leap_hand by 62 mm,
+ * aloha by 20 mm, robotiq_2f85_v4 by 7 mm, and dynamixel_2r's base by 531 mm with its
+ * links hanging below it. The robot is welded to the world and needs no support, so
+ * this changes nothing physical; it is there so a hovering arm reads as mounted.
+ *
+ *   plinth  the base's own footprint, from the surface up to the base, when nothing of
+ *           the robot hangs below the base inside that footprint
+ *   clamp   otherwise: a post beside the robot, clear of all of it, with an arm into the
+ *           base's side, on the first side (behind, left, right, front) where the post
+ *           still stands on the surface, or failing that on the floor (`floor`); null
+ *           when neither does
+ *
+ * `onSurface(p, r)` says whether a robot-frame point (x, y) with radius r around it is
+ * on the surface the robot stands on. `floor`, for a robot on a pedestal, whose disk
+ * is sized to the base and has no room for a post: {z, clearRadius, ok(p, r, zTop)},
+ * the floor's height in the robot frame, the radius the post's foot must stay outside
+ * (the pedestal's), and whether a post there, up to zTop, is clear of the room.
+ * Measured: dynamixel_2r hung 530 mm over the warehouse pedestal with no stand, since
+ * no side of a 100 mm disk could take its post. Everything returned is in the robot frame.
+ */
+export function standFor(profile, onSurface = () => true, floor = null) {
+  const top = profile.rootZMin;                                    // the base's underside
+  // A plinth stands under the base, on the riser when there is one (riserFor fills
+  // from the surface up to baseSupportHeight) and on the surface otherwise.
+  const bottom = baseSupportHeight(profile);
+  // A clamp's post stands beside the robot, where there is no riser: it starts on the
+  // surface itself, which is lower than the origin when some part of the robot reaches
+  // below it at home. (Starting it at the origin left its foot that far in the air.)
+  const surface = supportHeight(profile);
+  if (!(top - bottom >= RISER_MIN)) return null;
+  const base = profile.baseBoxes || [];
+  if (!base.length) return null;
+  const fp = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const b of base) {
+    fp[0] = Math.min(fp[0], b[0]); fp[1] = Math.min(fp[1], b[1]);
+    fp[2] = Math.max(fp[2], b[3]); fp[3] = Math.max(fp[3], b[4]);
+  }
+  // Robot geometry below the base's underside: a hand's fingers, a hanging link.
+  const hanging = (profile.boxes || []).filter((b) => b[2] < top - 1e-4 && b[5] > bottom);
+  const overlapsXY = (b, r) => b[0] < r[2] && b[3] > r[0] && b[1] < r[3] && b[4] > r[1];
+  if (!hanging.some((b) => overlapsXY(b, fp))) {
+    const h = (top - bottom) / 2;
+    return {
+      kind: 'plinth',
+      geoms: [{ type: 'box', pos: [(fp[0] + fp[2]) / 2, (fp[1] + fp[3]) / 2, bottom + h], size: [(fp[2] - fp[0]) / 2, (fp[3] - fp[1]) / 2, h] }],
+    };
+  }
+  // A post far enough out that it clears every part of the robot, at any height.
+  const [cx, cy] = profile.baseCenter;
+  const reachOut = (ux, uy) => {
+    let far = 0;
+    for (const b of profile.boxes || []) {
+      for (const x of [b[0], b[3]]) for (const y of [b[1], b[4]]) far = Math.max(far, (x - cx) * ux + (y - cy) * uy);
+    }
+    return far;
+  };
+  // How far the base itself reaches along a direction: the arm meets the base's side
+  // there instead of running in to its centre, through whatever hangs under it.
+  const baseReach = (ux, uy) => {
+    let far = 0;
+    for (const b of base) {
+      for (const x of [b[0], b[3]]) for (const y of [b[1], b[4]]) far = Math.max(far, (x - cx) * ux + (y - cy) * uy);
+    }
+    return far;
+  };
+  const baseKeys = new Set(base.map((b) => JSON.stringify(b)));
+  const notBase = (profile.boxes || []).filter((b) => !baseKeys.has(JSON.stringify(b)));
+  const r = STAND_POST_RADIUS;
+  let fallback = null;
+  for (const turn of [Math.PI, Math.PI / 2, -Math.PI / 2, 0]) {
+    const a = profile.manipDir + turn;
+    const ux = Math.cos(a), uy = Math.sin(a);
+    const postTop = top + STAND_ARM;
+    let d = reachOut(ux, uy) + r + 0.01;
+    let post = [cx + ux * d, cy + uy * d];
+    let foot = surface;
+    if (!onSurface(post, STAND_FOOT[0])) {
+      if (!floor) continue;
+      // Down to the floor beside the pedestal, the foot plate clear of it.
+      d = Math.max(d, floor.clearRadius + STAND_FOOT[0] + 0.005);
+      post = [cx + ux * d, cy + uy * d];
+      if (floor.ok && !floor.ok(post, STAND_FOOT[0], postTop)) continue;
+      foot = floor.z;
+    }
+    const armStart = Math.max(0, Math.min(d - r, baseReach(ux, uy) - 0.005));
+    const halfLen = (d - armStart) / 2;
+    const mid = armStart + halfLen;
+    const q = [Math.cos(a / 2), 0, 0, Math.sin(a / 2)];
+    const arm = { type: 'box', pos: [cx + ux * mid, cy + uy * mid, top + STAND_ARM / 2], size: [halfLen, r * 0.75, STAND_ARM / 2], quat: q };
+    const stand = {
+      kind: 'clamp',
+      geoms: [
+        { type: 'cylinder', pos: [post[0], post[1], foot + STAND_FOOT[1]], size: [STAND_FOOT[0], STAND_FOOT[1]] },
+        { type: 'cylinder', pos: [post[0], post[1], (foot + postTop) / 2], size: [r, (postTop - foot) / 2] },
+        // From the post to the base's side, just above its underside.
+        arm,
+      ],
+    };
+    // Take the first side whose arm passes through nothing of the robot but its base;
+    // failing that, the first side that stands at all. Visual only either way (contype
+    // 0), and it clears the robot only as posed at home: a swinging arm can pass it.
+    const armBox = standBoxes({ geoms: [arm] })[0];
+    if (!notBase.some((b) => overlapVolume(armBox, b, 0.0005) > 0)) return stand;
+    if (!fallback) fallback = stand;
+  }
+  return fallback;
+}
+
+/** Robot-frame bounding boxes of a stand's geoms: boxes turned about z, upright cylinders. */
+export function standBoxes(stand) {
+  return (stand?.geoms || []).map((g) => {
+    const hz = g.type === 'box' ? g.size[2] : g.size[1];
+    let hx = g.size[0];
+    let hy = g.type === 'box' ? g.size[1] : g.size[0];
+    if (g.type === 'box' && g.quat) {
+      const yaw = 2 * Math.atan2(g.quat[3], g.quat[0]);
+      const c = Math.abs(Math.cos(yaw)), sn = Math.abs(Math.sin(yaw));
+      [hx, hy] = [c * g.size[0] + sn * g.size[1], sn * g.size[0] + c * g.size[1]];
+    }
+    return [g.pos[0] - hx, g.pos[1] - hy, g.pos[2] - hz, g.pos[0] + hx, g.pos[1] + hy, g.pos[2] + hz];
+  });
+}
+
+/**
  * Every candidate pose for this robot in this room, best first, each with its clash
  * report. The caller takes the first clear one (choosePlacement) or walks the list
  * when MuJoCo's contact check rejects one.
@@ -144,7 +275,12 @@ export function placementCandidates(profile, env, envBoxes) {
     // middle), every quarter turn is equally plausible, so all four are candidates and
     // the fit ranking picks. Facing +x alone put aloha's 1.33 m frame across a 0.8 m
     // desk and 93 mm into the wall behind it.
-    const turns = String(profile.manipSource || '').startsWith('default') ? [0, 90, 180, 270] : [0];
+    // Every other robot faces the surface first, and the quarter turns are a fallback
+    // (`turned`), ranked after every facing candidate: trossen_wxai's two bases, 0.92 m
+    // apart with the arms facing each other, measure a working direction straight across
+    // the rig, so facing the coffee table put one base 450 mm out over the floor.
+    const anyTurn = String(profile.manipSource || '').startsWith('default');
+    const turns = [0, 90, 180, 270];
     for (const ws of env.workstations) {
       const edge = EDGES[ws.approach];
       if (!edge) continue;
@@ -176,10 +312,40 @@ export function placementCandidates(profile, env, envBoxes) {
                 + Math.max(0, ws.rect[1] - b[1] - 0.01) + Math.max(0, b[4] - ws.rect[3] - 0.01);
             }
           }
+          // A stand's post must stand on what the robot stands on: the table top, or
+          // the pedestal's disk.
+          const onSurface = pedestal
+            ? (p, rad) => Math.hypot(p[0] - profile.baseCenter[0], p[1] - profile.baseCenter[1]) + rad <= profile.baseRadius + PEDESTAL_MARGIN
+            : (p, rad) => {
+              const q = toRoom(pose, [p[0], p[1], 0]);
+              return q[0] - rad >= ws.rect[0] && q[0] + rad <= ws.rect[2] && q[1] - rad >= ws.rect[1] && q[1] + rad <= ws.rect[3];
+            };
+          // Beside a pedestal the post may stand on the floor instead (see standFor),
+          // where it must not run into the room: the conveyor, racking.
+          const floor = pedestal ? {
+            z: zSupport - ws.top,
+            clearRadius: profile.baseRadius + PEDESTAL_MARGIN,
+            ok: (p, rad, zTop) => {
+              const q = toRoom(pose, [p[0], p[1], 0]);
+              return clashes([[q[0] - rad, q[1] - rad, 0, q[0] + rad, q[1] + rad, pose.z + zTop]], envBoxes).volume === 0;
+            },
+          } : null;
+          // A plinth stacks on the riser. A clamp holds the base from the side, so a
+          // riser under the base would be a stub touching nothing, among whatever hangs
+          // there.
+          const stand = standFor(profile, onSurface, floor);
+          // The stand must not run through the room either: a plinth on a table top
+          // went through the kitchen's cutting board. It counts as clash, so the ranking
+          // walks past such a slot like any other.
+          const standClash = stand ? clashes(standBoxes(stand).map((b) => boxToRoom(pose, b)), envBoxes) : null;
+          const clashWith = [...report.hits];
+          for (const h of standClash?.hits || []) if (!clashWith.includes(h)) clashWith.push(h);
           out.push({
             kind: 'workstation', slotId: ws.id, slotLabel: ws.label, mount: ws.mount || 'surface',
-            surfaceId: ws.id, pose, along: f, turn, camera: ws.camera, pedestal: ped, riser: riserFor(profile),
-            clash: report.volume, clashWith: report.hits, offSurface,
+            surfaceId: ws.id, pose, along: f, turn, turned: !anyTurn && turn !== 0, camera: ws.camera, pedestal: ped,
+            riser: stand?.kind === 'clamp' ? null : riserFor(profile),
+            stand,
+            clash: report.volume + (standClash?.volume || 0), clashWith, standClash: standClash?.volume || 0, offSurface,
           });
         }
       }
@@ -246,9 +412,12 @@ function pedestalFor(profile, pose, ws) {
  */
 export function rankCandidates(candidates) {
   const fits = (c) => c.offSurface < 0.02;
-  const clear = candidates.filter((c) => c.clash === 0 && fits(c));
+  // A fallback turn (placementCandidates) comes after every facing candidate that fits;
+  // the sort is stable, so slot order holds within each.
+  const turned = (c) => (c.turned ? 1 : 0);
+  const clear = candidates.filter((c) => c.clash === 0 && fits(c)).sort((a, b) => turned(a) - turned(b));
   const rest = candidates.filter((c) => !(c.clash === 0 && fits(c)))
-    .sort((a, b) => (fits(b) - fits(a)) || (a.clash - b.clash) || (a.offSurface - b.offSurface));
+    .sort((a, b) => (fits(b) - fits(a)) || (a.clash - b.clash) || (a.offSurface - b.offSurface) || (turned(a) - turned(b)));
   return [...clear, ...rest];
 }
 

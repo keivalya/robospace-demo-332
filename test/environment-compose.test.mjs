@@ -10,13 +10,14 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { loadMujocoForTests, createNodeDemo, readRoomXmlFromDisk, ENV_DIR, freeBodies } from './envHarness.mjs';
+import { readFixtures } from '../examples/utils/fixtures.js';
 import { ENVIRONMENTS, ENVIRONMENT_IDS, getEnvironment, surfacesOf } from '../examples/environments/environments.js';
 import {
   parseRoomXml, composeEnvironmentXml, cleanRobotXml, robotProbeXml, primitiveInertia, sceneSettingsXml,
 } from '../examples/utils/environmentComposer.js';
 import {
   toRoom, toRobot, placementCandidates, choosePlacement, planProps, planCamera, supportHeight, rankCandidates,
-  riserFor, isFloorStanding,
+  riserFor, isFloorStanding, standFor, standBoxes, boxToRoom,
 } from '../examples/utils/placement.js';
 import { measureRobotProfile, ProfileUnsupportedError, geomBox, geomWorldBox } from '../examples/utils/robotProfile.js';
 import {
@@ -75,6 +76,25 @@ check(!throws(() => parseRoomXml(`<mujoco><worldbody>${FLOOR}<body name="rs_env_
   'a moving body with its own <inertial> parses (must happen)');
 check(!throws(() => parseRoomXml(`<mujoco><!-- euler="0 0 1" name="x" --><worldbody>${FLOOR}</worldbody></mujoco>`)),
   'rules ignore text inside comments');
+// Moving parts: a slide joint with limits and damping, and excludes between room bodies.
+const drawerRoom = (joint, contact = '<contact><exclude body1="world" body2="rs_env_d"/></contact>') => `<mujoco><worldbody>${FLOOR}
+  <body name="rs_env_d"><joint name="rs_env_d_slide" ${joint}/><inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/><geom type="box" size=".1 .1 .1"/></body>
+  </worldbody>${contact}</mujoco>`;
+const goodJoint = 'type="slide" axis="0 -1 0" limited="true" range="0 0.4" damping="10"';
+let drawerParsed = null;
+check(!throws(() => { drawerParsed = parseRoomXml(drawerRoom(goodJoint)); }) && drawerParsed.excludes.length === 1,
+  'a limited, damped slide joint and an exclude against the world parse (must happen)');
+for (const [label, xml, re] of [
+  ['a hinge', drawerRoom('type="hinge" limited="true" range="0 90" damping="1"'), /slide/],
+  ['a joint with no type (MuJoCo would make it a hinge)', drawerRoom('limited="true" range="0 1" damping="1"'), /slide/],
+  ['a slide without limited="true"', drawerRoom('type="slide" range="0 0.4" damping="10"'), /limited/],
+  ['a slide with a backwards range', drawerRoom('type="slide" limited="true" range="0.4 0" damping="10"'), /range/],
+  ['a slide with no damping', drawerRoom('type="slide" limited="true" range="0 0.4"'), /damping/],
+  ['an exclude naming a robot body', drawerRoom(goodJoint, '<contact><exclude body1="link7" body2="rs_env_d"/></contact>'), /rs_env_ bodies or world/],
+  ['a contact pair', drawerRoom(goodJoint, '<contact><pair geom1="rs_env_floor" geom2="rs_env_floor"/></contact>'), /only hold <exclude>/],
+]) {
+  check(throws(() => parseRoomXml(xml), re), `a room with ${label} is rejected`);
+}
 
 // ── frame maths ──────────────────────────────────────────────────────────────
 console.log('frame maths');
@@ -188,6 +208,95 @@ const mobileProfile = (over = {}) => ({
   check(near(supportHeight(hand), -0.044) && near(riserFor(hand).size[1] * 2, 0.014),
     'a hand whose fingers hang below its palm hovers with its fingertips on the surface');
 
+  // A base that starts above its own origin hovers over the surface (xarm7's link_base
+  // is at z = 0.12). It gets a visual stand; a base at the origin does not (control).
+  check(standFor(armProfile()) === null && standFor(sunk) === null, 'no stand when the base rests on the surface (control)');
+  const lifted = armProfile({
+    rootZMin: 0.12, zMin: 0.12,
+    boxes: [box(-0.08, -0.08, 0.12, 0.08, 0.08, 0.25), box(0.05, -0.05, 0.4, 0.45, 0.05, 0.6)],
+    baseBoxes: [box(-0.08, -0.08, 0.12, 0.08, 0.08, 0.25)],
+  });
+  const plinth = standFor(lifted);
+  check(plinth?.kind === 'plinth' && near(plinth.geoms[0].pos[2], 0.06) && near(plinth.geoms[0].size[2], 0.06)
+    && near(plinth.geoms[0].size[0], 0.08) && near(plinth.geoms[0].size[1], 0.08),
+    'a base 120 mm above the surface stands on a plinth of its own footprint, from the surface up to it');
+  const liftedChoice = choosePlacement(lifted, env, roomBoxes).chosen;
+  check(near(liftedChoice.pose.z, ws.top) && liftedChoice.stand?.kind === 'plinth',
+    'the robot is not moved for it: its origin is still at the surface, and the stand is in the candidate');
+  // A stand counts as clash with the room. Put a board (a cutting board on a counter)
+  // where the chosen plinth stands, below the base: only the stand hits it.
+  {
+    const pr = boxToRoom(liftedChoice.pose, standBoxes(liftedChoice.stand)[0]);
+    const board = { name: 'board', box: [pr[0] + 0.01, pr[1] + 0.01, liftedChoice.pose.z + 0.02, pr[3] - 0.01, pr[4] - 0.01, liftedChoice.pose.z + 0.08] };
+    const same = (c) => c.slotId === liftedChoice.slotId && c.along === liftedChoice.along && c.turn === liftedChoice.turn;
+    const was = placementCandidates(lifted, env, roomBoxes).find(same);
+    const now = placementCandidates(lifted, env, [board]).find(same);
+    check(was.clash === 0 && now.standClash > 0 && now.clash === now.standClash && now.clashWith.includes('board'),
+      `a plinth through a board on the table is a clash (${(now.standClash * 1e6).toFixed(0)} cm^3), the robot itself clear of it`);
+    const moved = choosePlacement(lifted, env, [board]).chosen;
+    check(!same(moved) && moved.clash === 0, `and the robot goes to the next clear slot (${moved.slotId} at ${moved.along}, turn ${moved.turn})`);
+  }
+  const liftedXml = composeEnvironmentXml({ robotFile: 'r.xml', robotLabel: 'r', env, roomXml: fs.readFileSync(`${ENV_DIR}${env.file}`, 'utf8'), chosen: liftedChoice, props: [] });
+  check(/<geom name="rs_env_stand"[^>]*contype="0" conaffinity="0" material="rs_env_pedestal"/.test(liftedXml) && /<material name="rs_env_pedestal"/.test(liftedXml),
+    'the stand is composed visual-only, with its material');
+  // Links hanging below the base (dynamixel_2r): a plinth would run through them, so a
+  // post beside the robot with an arm into the base, clear of every robot box.
+  const hangingArm = armProfile({
+    rootZMin: 0.5, zMin: 0.1, manipDir: 0,
+    boxes: [box(-0.05, -0.05, 0.5, 0.05, 0.05, 0.55), box(-0.03, -0.03, 0.1, 0.03, 0.03, 0.5), box(0, -0.03, 0.1, 0.2, 0.03, 0.16)],
+    baseBoxes: [box(-0.05, -0.05, 0.5, 0.05, 0.05, 0.55)],
+  });
+  const clamp = standFor(hangingArm);
+  const post = clamp?.geoms[1];
+  check(clamp?.kind === 'clamp' && post.pos[0] < -0.05 && near(post.pos[2] - post.size[1], 0) && near(post.pos[2] + post.size[1], 0.53),
+    'links hanging under the base get a clamp: a post behind the robot from the surface to just above the base underside');
+  check(hangingArm.boxes.every((b) => post.pos[0] + post.size[0] <= b[0] || post.pos[0] - post.size[0] >= b[3]),
+    'the post clears every part of the robot');
+  const armBox = standBoxes(clamp)[2];
+  check(armBox[3] <= -0.04 && armBox[3] >= -0.05, `the arm meets the base's side (ends at x ${armBox[3].toFixed(3)}), not its centre through the hanging links`);
+  check(hangingArm.boxes.slice(1).every((b) => !(armBox[0] < b[3] && armBox[3] > b[0] && armBox[2] < b[5] - 5e-4 && armBox[5] > b[2] + 5e-4)),
+    'and passes through none of them');
+  // Something of the robot behind the base at the arm's height: the post moves to a side
+  // where the arm meets only the base. Control: the profile without it is clamped behind.
+  const tail = armProfile({
+    ...hangingArm,
+    boxes: [...hangingArm.boxes, box(-0.2, -0.02, 0.49, -0.05, 0.02, 0.56)],
+  });
+  const tailStand = standFor(tail);
+  const tailArm = standBoxes(tailStand)[2];
+  check(tailStand?.kind === 'clamp' && Math.abs(tailStand.geoms[1].pos[1]) > 0.05 && tailArm[0] > -0.06,
+    `a part sticking out behind at the arm's height moves the post to a side (post at y ${tailStand?.geoms[1].pos[1].toFixed(3)})`);
+  check(clamp.geoms[1].pos[0] < -0.05 && Math.abs(clamp.geoms[1].pos[1]) < 1e-9, 'control: without that part the post is behind');
+  check(standFor(hangingArm, () => false) === null, 'with nowhere on the surface for the post, no stand (the robot is left as it is)');
+  const sideways = standFor(hangingArm, (p) => p[1] > 0.05);
+  check(sideways?.kind === 'clamp' && sideways.geoms[1].pos[1] > 0.05, 'when behind is off the surface, the post goes to a side that is on it');
+  // On a pedestal (warehouse) the disk has no room for the post: it stands on the floor
+  // beside the pedestal, foot plate clear of it, when the room is clear there.
+  const floor = { z: -0.8, clearRadius: 0.08, ok: () => true };
+  const onFloor = standFor(hangingArm, () => false, floor);
+  const [fFoot, fPost] = onFloor?.geoms || [];
+  check(onFloor?.kind === 'clamp' && near(fFoot.pos[2] - fFoot.size[1], -0.8) && near(fPost.pos[2] - fPost.size[1], -0.8)
+    && near(fPost.pos[2] + fPost.size[1], 0.53) && Math.hypot(fFoot.pos[0], fFoot.pos[1]) - fFoot.size[0] >= 0.08,
+    'beside a pedestal the post stands on the floor, its foot clear of the pedestal, up to just above the base');
+  const blocked = [];
+  check(standFor(hangingArm, () => false, { ...floor, ok: (p) => { blocked.push(p); return false; } }) === null && blocked.length === 4,
+    'control: with the room in the way on every side, no stand (each side was tried)');
+  check(standFor(hangingArm, () => true, floor)?.geoms[0].pos[2] === standFor(hangingArm)?.geoms[0].pos[2],
+    'a post that fits on the surface stays there even when a floor is offered');
+  // A base above its origin with a part reaching below the origin: the surface is at
+  // supportHeight (-0.03 here), and the stand must start there, not at the origin.
+  const dangling = armProfile({
+    rootZMin: 0.3, zMin: -0.03, manipDir: 0,
+    boxes: [box(-0.05, -0.05, 0.3, 0.05, 0.05, 0.35), box(-0.02, -0.02, -0.03, 0.02, 0.02, 0.3)],
+    baseBoxes: [box(-0.05, -0.05, 0.3, 0.05, 0.05, 0.35)],
+  });
+  const dStand = standFor(dangling);
+  const dFoot = dStand?.geoms[0];
+  check(near(supportHeight(dangling), -0.03) && dStand?.kind === 'clamp' && near(dFoot.pos[2] - dFoot.size[1], -0.03),
+    'a stand starts on the surface (supportHeight), not at the model origin above it');
+  const dChoice = choosePlacement(dangling, env, roomBoxes).chosen;
+  check(dChoice.stand?.kind === 'clamp' && dChoice.riser === null, 'with a clamp there is no riser stub under the base as well');
+
   // A symmetric bimanual rig (aloha: 1.33 m along x, arms facing each other) has no
   // measured working direction; its long axis must be allowed to run along the desk.
   const rig = armProfile({
@@ -200,8 +309,17 @@ const mobileProfile = (over = {}) => ({
   check(new Set(rigCands.map((c) => c.turn)).size === 4, 'a robot with no measured working direction gets all four quarter turns as candidates');
   check(rigChoice.offSurface < 0.02 && Math.abs(Math.sin(rigChoice.pose.yaw)) > 0.99,
     `the rig is turned so its long axis runs along the ${rigChoice.slotLabel} and its base fits on it`);
-  check(new Set(placementCandidates(armProfile(), lr, []).map((c) => c.turn)).size === 1,
-    'an arm with a measured working direction is not turned (control)');
+  const armCands = placementCandidates(armProfile(), lr, []);
+  check(armCands.every((c) => c.turned === (c.turn !== 0)) && choosePlacement(armProfile(), lr, []).chosen.turn === 0,
+    'an arm with a measured working direction faces the surface; its quarter turns are only a fallback (control)');
+  check(rigCands.every((c) => !c.turned), 'with no measured direction, no turn is a fallback');
+  // The same rig with a measured direction across it (trossen_wxai: two bases 0.92 m
+  // apart, arms facing each other) fits no surface facing it, so the fallback is used.
+  const measuredRig = { ...rig, manipSource: 'end effector at home' };
+  const mChoice = choosePlacement(measuredRig, lr, []).chosen;
+  const facingOnly = rankCandidates(placementCandidates(measuredRig, lr, []).filter((c) => !c.turned));
+  check(facingOnly[0].offSurface >= 0.02 && mChoice.turned && mChoice.offSurface < 0.02,
+    `a rig that overhangs every surface facing it is turned to fit (${mChoice.slotLabel}, turn ${mChoice.turn}; facing overhangs ${Math.round(facingOnly[0].offSurface * 1000)} mm)`);
 
   // A fixed robot far taller than a desk stands on the floor instead (google_robot).
   const tall = armProfile({ height: 1.78, boxes: [box(-0.4, -0.4, 0, 0.4, 0.4, 1.78)], baseRadius: 0.44 });
@@ -328,6 +446,128 @@ for (const envId of ENVIRONMENT_IDS) {
     && FS.analyzePath('/working/custom_scenes/upload_arm/scene.xml').exists, 'choosing None removes only the environment files');
   check(memCache.size === 1, 'the upload profile was measured once and cached (one entry)');
 }
+// The kitchen drawer: closed at spawn, opens when pulled against its damping, stops at
+// its 0.40 m limit, slides through the solid counter (contact excluded) and still
+// carries what is put in it (contact with anything else kept).
+console.log('kitchen drawer');
+{
+  await applyEnvironment(demo, { envId: 'kitchen', robot: upload, readRoomXml: readRoomXmlFromDisk, cache });
+  const m = demo.model;
+  const d = demo.simulation;
+  let fx = readFixtures(m, d);
+  check(fx.length === 1 && fx[0].name === 'rs_env_drawer' && fx[0].label === 'drawer' && near(fx[0].open_fraction, 0, 1e-6)
+    && fx[0].range[0] === 0 && near(fx[0].range[1], 0.4, 1e-12), `one fixture, the drawer, closed at spawn (${JSON.stringify(fx.map((f) => [f.name, f.open_fraction]))})`);
+  check(fx[0].grip && fx[0].grip.length === 3, 'with a grip point to hold it by');
+  const bodies = readNames(m, m.name_bodyadr, m.nbody, 'body');
+  const drawerBody = bodies.indexOf('rs_env_drawer');
+  const jq = m.jnt_qposadr[readNames(m, m.name_jntadr, m.njnt, 'joint').indexOf('rs_env_drawer_slide')];
+  // Pull along the drawer's own axis (out of the counter) with 40 N for 0.3 s.
+  const axisWorld = [0, 0, 0];
+  const R = d.xmat.slice(9 * drawerBody, 9 * drawerBody + 9);
+  for (let i = 0; i < 3; i++) axisWorld[i] = R[3 * i + 1] * -1;     // body axis (0,-1,0) in world
+  const pull = (N, seconds) => {
+    for (let i = 0, n = Math.round(seconds / m.opt.timestep); i < n; i++) {
+      d.qfrc_applied.fill(0);
+      const p = d.xipos.slice(3 * drawerBody, 3 * drawerBody + 3);
+      d.applyForce(N * axisWorld[0], N * axisWorld[1], N * axisWorld[2], 0, 0, 0, p[0], p[1], p[2], drawerBody);
+      d.step();
+    }
+    d.qfrc_applied.fill(0);
+  };
+  pull(15, 0.3);
+  const opened = d.qpos[jq];
+  const v0 = d.qvel[m.jnt_dofadr[readNames(m, m.name_jntadr, m.njnt, 'joint').indexOf('rs_env_drawer_slide')]];
+  check(opened > 0.05 && opened < 0.3 && v0 > 0, `15 N for 0.3 s opens it ${(opened * 100).toFixed(1)} cm, moving at ${v0.toFixed(2)} m/s`);
+  for (let i = 0; i < 500; i++) d.step();
+  // Let go: damping b and runner friction stop it. Without friction it would coast m v0 / b.
+  const coast = d.qpos[jq] - opened;
+  const bound = 2.9 * v0 / m.dof_damping[m.jnt_dofadr[readNames(m, m.name_jntadr, m.njnt, 'joint').indexOf('rs_env_drawer_slide')]];
+  check(Math.abs(d.qvel[m.jnt_dofadr[readNames(m, m.name_jntadr, m.njnt, 'joint').indexOf('rs_env_drawer_slide')]]) < 1e-3
+    && coast > 0.5 * bound && coast < bound,
+    `let go, it coasts ${(coast * 100).toFixed(2)} cm and stops: between half and all of m v0 / b = ${(bound * 100).toFixed(2)} cm`);
+  pull(200, 1.0);
+  fx = readFixtures(m, d);
+  check(d.qpos[jq] <= 0.4 + 0.005 && fx[0].open_fraction > 0.97, `pulled hard, it stops at its limit (${(d.qpos[jq] * 100).toFixed(2)} cm, open fraction ${fx[0].open_fraction.toFixed(3)})`);
+  const composed = new TextDecoder().decode(mujoco.FS.readFile(`/working/${demo.params.scene}`));
+  check(/<contact>\s*<exclude body1="world" body2="rs_env_drawer"\/>\s*<\/contact>/.test(composed), 'the composed scene carries the room\'s exclude');
+  check(readFixtures(null, null).length === 0, 'no model: no fixtures');
+
+  // Two variants of the same composed scene, compiled beside it:
+  //   no exclude (control): the drawer is held by the counter it sits in;
+  //   a 0.3 kg box on the drawer's floor: it rides out with the drawer, so contact with
+  //   everything but the room's static geometry is kept.
+  const dir = demo.params.scene.replace(/\/[^/]+$/, '');
+  const R0 = Array.from(d.xmat.slice(9 * drawerBody, 9 * drawerBody + 9));
+  const variant = (file, xml) => {
+    mujoco.FS.writeFile(`/working/${dir}/${file}`, xml);
+    const vm = compileModel(mujoco, `/working/${dir}/${file}`);
+    const vd = new mujoco.Simulation(vm, new mujoco.State(vm));
+    vd.forward();
+    return [vm, vd];
+  };
+  const pullIn = (vm, vd, N, seconds) => {
+    const b = readNames(vm, vm.name_bodyadr, vm.nbody, 'body').indexOf('rs_env_drawer');
+    for (let i = 0, n = Math.round(seconds / vm.opt.timestep); i < n; i++) {
+      vd.qfrc_applied.fill(0);
+      const p = vd.xipos.slice(3 * b, 3 * b + 3);
+      vd.applyForce(N * axisWorld[0], N * axisWorld[1], N * axisWorld[2], 0, 0, 0, p[0], p[1], p[2], b);
+      vd.step();
+    }
+    vd.qfrc_applied.fill(0);
+  };
+  // Contacts between body b and any other body (the same code must find the box resting
+  // on the drawer floor below, or "touches nothing" would pass on a binding that hides contacts).
+  const contactsOf = (vm, vd, b) => {
+    let n = 0;
+    for (let i = 0; i < vd.ncon; i++) {
+      const c = vd.contact.get ? vd.contact.get(i) : vd.contact[i];
+      if ((vm.geom_bodyid[c.geom1] === b) !== (vm.geom_bodyid[c.geom2] === b)) n++;
+    }
+    return n;
+  };
+  const slideOf = (vm, vd) => vd.qpos[vm.jnt_qposadr[readNames(vm, vm.name_jntadr, vm.njnt, 'joint').indexOf('rs_env_drawer_slide')]];
+  {
+    // Control: the exclude is not what lets the drawer move. Without it, the closed
+    // drawer touches no room geometry (the cavity is clean) and the same pull opens it
+    // the same distance.
+    const [vm, vd] = variant('no_exclude.xml', composed.replace(/<contact>\s*<exclude body1="world" body2="rs_env_drawer"\/>\s*<\/contact>/, ''));
+    const touching = contactsOf(vm, vd, readNames(vm, vm.name_bodyadr, vm.nbody, 'body').indexOf('rs_env_drawer'));
+    pullIn(vm, vd, 15, 0.3);
+    const moved = slideOf(vm, vd);
+    check(touching === 0 && Math.abs(moved - opened) < 0.005,
+      `without the exclude the closed drawer touches nothing (${touching} contacts) and opens the same (${(moved * 100).toFixed(1)} cm)`);
+    try { vd.free(); } catch (_) { /* gone */ }
+  }
+  {
+    // Drawer floor top in its own frame: z = -0.30 + 0.006; the box centre 0.03 above it.
+    const local = [0, 0.221, -0.294 + 0.031];
+    const p0 = Array.from(d.xpos.slice(3 * drawerBody, 3 * drawerBody + 3));
+    for (let i = 0; i < 3; i++) p0[i] = d.xpos[3 * drawerBody + i] - axisWorld[i] * d.qpos[jq];   // closed position
+    const at = [0, 1, 2].map((i) => p0[i] + R0[3 * i] * local[0] + R0[3 * i + 1] * local[1] + R0[3 * i + 2] * local[2]);
+    const box = `    <body name="rs_test_box" pos="${at.join(' ')}" childclass="rs_env">
+      <freejoint/>
+      <inertial pos="0 0 0" mass="0.3" diaginertia="0.00018 0.00018 0.00018"/>
+      <geom type="box" size="0.03 0.03 0.03" mass="0.3"/>
+    </body>
+  </worldbody>`;
+    const [vm, vd] = variant('with_box.xml', composed.replace(/  <\/worldbody>/, box));
+    for (let i = 0; i < 250; i++) vd.step();                       // let the box settle on the drawer floor
+    const bb = readNames(vm, vm.name_bodyadr, vm.nbody, 'body').indexOf('rs_test_box');
+    const resting = contactsOf(vm, vd, bb);
+    check(resting > 0, `control: the contact count sees the box resting on the drawer floor (${resting} contacts)`);
+    const b0 = Array.from(vd.xpos.slice(3 * bb, 3 * bb + 3));
+    const s0 = slideOf(vm, vd);
+    pullIn(vm, vd, 15, 0.3);
+    for (let i = 0; i < 500; i++) vd.step();
+    const ds = slideOf(vm, vd) - s0;
+    const db = [0, 1, 2].map((i) => vd.xpos[3 * bb + i] - b0[i]);
+    const along = db[0] * axisWorld[0] + db[1] * axisWorld[1] + db[2] * axisWorld[2];
+    check(ds > 0.1 && Math.abs(along - ds) < 0.02 && Math.abs(db[2]) < 0.005,
+      `a box in the drawer rides out with it (drawer ${(ds * 100).toFixed(1)} cm, box ${(along * 100).toFixed(1)} cm, dropped ${(db[2] * 1000).toFixed(1)} mm)`);
+    try { vd.free(); } catch (_) { /* gone */ }
+  }
+}
+
 // Unsafe upload locations are refused before any file is touched.
 for (const dir of ['custom_scenes/..', 'custom_scenes/a/b', '../custom_scenes/x', 'scenes/x']) {
   let refused = false;

@@ -69,7 +69,7 @@ export const ENVIRONMENTS = {
   kitchen: {
     id: 'kitchen',
     label: 'Kitchen',
-    version: 1,
+    version: 2,                // 2: the counter drawer (rs_env_drawer)
     file: 'kitchen.xml',
     description: 'Island, counter run with sink and hob, fridge and a small table in a 5 m by 4.4 m room.',
     workstations: [

@@ -43,6 +43,10 @@ export function disposeSceneGraph(root) {
     seenMaterial.add(material);
     // Direct texture slots: map, normalMap, roughnessMap, envMap, ...
     for (const key of Object.keys(material)) disposeTexture(material[key]);
+    // The render profiles keep two copies of a MuJoCo texture and swap material.map
+    // between them (renderProfile.js); the one not in use at reload is only here.
+    const maps = material.userData?.rsMaps;
+    if (maps) for (const t of Object.values(maps)) disposeTexture(t);
     // ShaderMaterial keeps its textures in uniforms instead — this is where
     // Reflector holds the DataTexture handed to it as options.texture.
     if (material.uniforms) {

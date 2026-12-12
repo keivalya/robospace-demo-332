@@ -1,6 +1,7 @@
 // DragStateManager.js
 import * as THREE from 'three';
 import { Vector3 } from 'three';
+import { setHighlight } from './renderProfile.js';
 
 const TEXT_DECODER = new TextDecoder('utf-8');
 
@@ -134,18 +135,18 @@ export class DragStateManager {
             this.doubleClick = true;
             if (this.physicsObject) {
                 if (this.physicsObject == this.previouslySelected) {
-                    this.physicsObject.material.emissive.setHex(0x000000);
+                    setHighlight(this.physicsObject.material, null);
                     this.previouslySelected = null;
                 } else {
                     if (this.previouslySelected) {
-                        this.previouslySelected.material.emissive.setHex(0x000000);
+                        setHighlight(this.previouslySelected.material, null);
                     }
-                    this.physicsObject.material.emissive.setHex(this.higlightColor);
+                    setHighlight(this.physicsObject.material, this.higlightColor);
                     this.previouslySelected = this.physicsObject;
                 }
             } else {
                 if (this.previouslySelected) {
-                    this.previouslySelected.material.emissive.setHex(0x000000);
+                    setHighlight(this.previouslySelected.material, null);
                     this.previouslySelected = null;
                 }
             }
