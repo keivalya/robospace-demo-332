@@ -157,8 +157,9 @@ them. **Never enable layer 1 on the capture camera.** `test:visualizers` scans f
 
 ## Synthetic cameras are aimed from the previous capture
 
-Found 2026-12-12, while checking captures during a replay. It is **not fixed**, because
-the fix changes policy images and needs a board run first.
+Found 2026-12-12, while checking captures during a replay. **Fixed on the
+`capture-camera-aim` branch, which must not merge before a board run**, because the fix
+changes what the Panda policy sees.
 
 A robot with no camera of its own gets three synthetic ones: `front_camera`,
 `overhead_camera` and `gripper_camera` (`CameraViewer._updateVirtualCamera`). They are
@@ -190,11 +191,26 @@ In the second case the front image shows almost none of the robot, and the gripp
 shows a wall. The same lag is on `main` (`61bda86`). Ruled out as the cause: shadows, the
 headlight and the studio shadow refit, each turned off in turn.
 
-The fix is one line in `_updateVirtualCamera`: set `matrixAutoUpdate = true` (or call
-`updateMatrixWorld()` after setting the position) before `lookAt`. Doing so in a probe
-made the first capture after a move equal to the later ones. It changes what the Panda
-policy sees, possibly for the better, since the policy was trained on MuJoCo's own
-renderer, which has no such lag. Measure it on the board before shipping.
+The fix is one line at the top of `_updateVirtualCamera`: `matrixAutoUpdate = true`,
+so `lookAt` reads the new position. It changes what the Panda policy sees, possibly for
+the better, since the policy was trained on MuJoCo's own renderer, which has no such
+lag. Measure it on the board before merging.
+
+`npm run test:browser:cameras [-- <checkout>]` captures each synthetic camera after
+itself and after each other camera, paused, and compares the images. Its controls:
+- no image is blank;
+- the three views differ from each other.
+
+Results on UR5e at 256×256:
+
+| Checkout | Result |
+|---|---|
+| with the fix | all six pairs identical |
+| without it (`a11405b`) | all six differ, mean 22–74 of 255: front after overhead 58.6, overhead after gripper 73.6 |
+
+`render:parity`'s G2 does not cover this. Its captures use cameras defined in the model
+(`parity_cam`, `top_cam`), which take the other path, and they stay byte-identical with
+the fix.
 
 `test:browser:replay` compares the second of two captures, so this defect cannot make
 its check pass or fail.
